@@ -57,6 +57,7 @@ const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || '';
 const fundamentalsCache = new Map();
 const cashDividendCache = new Map();
 const globalMarketCache = new Map();
+let exchangeRates = null, exchangeRateJob = null, exchangeRateRetryAt = 0;
 let marketQuotesCache = { data: null, expiresAt: 0 };
 const secTickerCache = { expiresAt: 0, data: null };
 const assistantRateLimits = new Map();
@@ -202,6 +203,33 @@ const internationalMarkets = {
   kr: { country: 'South Korea', label: '韓國', currency: 'KRW' },
   fr: { country: 'France', label: '法國', currency: 'EUR' }
 };
+async function getTwdExchangeRates() {
+  const freshFor = 30 * 60 * 1000;
+  if (exchangeRates && Date.now() - Date.parse(exchangeRates.updatedAt) < freshFor) return exchangeRates;
+  if (!exchangeRateJob && Date.now() >= exchangeRateRetryAt) {
+    exchangeRateJob = (async () => {
+      try {
+        const response = await fetch('https://api.frankfurter.dev/v2/rates?base=TWD', { signal: AbortSignal.timeout(8000) });
+        if (!response.ok) throw new Error('匯率來源暫時無法回應。');
+        const rows = await response.json();
+        const rates = Object.fromEntries(rows.flatMap(({ base, quote, rate, date }) =>
+          base === 'TWD' && /^[A-Z]{3}$/.test(quote) && Number.isFinite(1 / rate) && rate > 0 && /^\d{4}-\d{2}-\d{2}$/.test(date)
+            ? [[quote, { rate: 1 / rate, date }]] : []));
+        if (!Object.keys(rates).length) throw new Error('匯率來源未提供可用資料。');
+        if (rates.GBP) rates.GBX = { ...rates.GBP, rate: rates.GBP.rate / 100 };
+        exchangeRates = { rates, source: 'Frankfurter', updatedAt: new Date().toISOString(), stale: false };
+      } catch {
+        exchangeRateRetryAt = Date.now() + 60 * 1000;
+      }
+    })().finally(() => { exchangeRateJob = null; });
+  }
+  await exchangeRateJob;
+  if (exchangeRates) {
+    const age = Date.now() - Date.parse(exchangeRates.updatedAt);
+    if (age < 7 * 24 * 60 * 60 * 1000) return { ...exchangeRates, stale: age >= freshFor };
+  }
+  throw Object.assign(new Error('暫時無法取得新台幣參考匯率。'), { status: 503 });
+}
 async function twelveDataRequest(endpoint, params) {
   if (!TWELVE_DATA_API_KEY) throw Object.assign(new Error('海外市場資料尚未設定。管理者需在伺服器環境變數加入 TWELVE_DATA_API_KEY。'), { status: 503 });
   const query = new URLSearchParams({ ...params, apikey: TWELVE_DATA_API_KEY });
@@ -917,6 +945,9 @@ const server = http.createServer(async (req, res) => {
       markets: Object.entries(internationalMarkets).map(([key, item]) => ({ key, ...item })),
       note: '可查詢市場與報價頻率依 Twelve Data 帳戶方案和交易所授權而定。'
     });
+    if (url.pathname === '/api/markets/exchange-rates' && req.method === 'GET') {
+      return send(res, 200, await getTwdExchangeRates());
+    }
     if (url.pathname === '/api/markets/search') {
       if (!await authorizeMarketRequest(req, res)) return;
       return send(res, 200, await searchInternationalStocks(url.searchParams.get('market'), url.searchParams.get('q')));

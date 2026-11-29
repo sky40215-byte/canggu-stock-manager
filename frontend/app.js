@@ -1,4 +1,4 @@
-import { calculateTopup, marketTotals, topupApiResult } from './portfolio-math.js?v=20261125d';
+import { amountInTwd, calculateTopup, marketTotals, marketTotalsInTwd, topupApiResult } from './portfolio-math.js?v=20261128e';
 import { formatScenarioMoney, mountScenarioComparison } from './scenario-compare.js?v=20261126k';
 import { mountQuickSearch } from './quick-search.js?v=20261125d';
 import { mountPortfolioStress } from './portfolio-stress.js?v=20261126k';
@@ -17,6 +17,7 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
   let internationalQuoteMap = new Map();
   const overviewQuoteJobs = new Map();
   const overviewQuoteStatus = new Map();
+  let overviewFx = { rates: {} }, overviewFxJob = null, nextFxCheckAt = 0, fxFailed = false;
   let lastInternationalQuote = null;
   let stockLookupRequest = 0;
   let quoteRefreshPromise = null;
@@ -75,6 +76,7 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
   function startAppServices() {
     if (servicesStarted) return;
     servicesStarted = true; checkFugleStatus(); renderCandidates(); refreshQuotes(); checkTopupReviewReminders(); renderTopupReviewReminders();
+    refreshOverviewData();
     if (!$('workspace').hidden) maybeLoadWorkspaceHolding();
   }
   async function initAccountSync() {
@@ -211,9 +213,18 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     const { data, error } = await supabaseClient.from('portfolio_data').select('data,updated_at').eq('user_id', id).maybeSingle();
     if (cloudUser?.id !== id || revision !== cloudRevision || cloudDirty || document.querySelector('dialog[open]')) return;
     if (error) { $('syncBadge').innerHTML = '<i></i>同步檢查失敗'; return; }
-    if (data?.data && data.updated_at > lastCloudUpdatedAt) { state = normalizePortfolio(data.data); lastCloudUpdatedAt = data.updated_at; persistLocalOnly(); render(); }
+    if (data?.data && data.updated_at > lastCloudUpdatedAt) {
+      state = normalizePortfolio(data.data); lastCloudUpdatedAt = data.updated_at; persistLocalOnly(); render();
+      if (!$('overview').hidden) refreshOverviewData();
+    }
   }
-  function refreshVisibleData() { pullCloudData(); if (servicesStarted && Date.now() - lastQuoteFetchAt > 60000) refreshQuotes(); if (servicesStarted) void dividendTracker.refresh(); }
+  function refreshVisibleData() {
+    pullCloudData();
+    if (!servicesStarted) return;
+    if (!$('overview').hidden) refreshOverviewData();
+    else if (Date.now() - lastQuoteFetchAt > 60000) refreshQuotes();
+    void dividendTracker.refresh();
+  }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshVisibleData(); });
   window.addEventListener('focus', refreshVisibleData);
   setInterval(pullCloudData, 45000);
@@ -223,6 +234,8 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
   const marketLabels = { tw: '台灣', us: '美國', jp: '日本', hk: '香港', gb: '英國', de: '德國', ca: '加拿大', au: '澳洲', in: '印度', sg: '新加坡', kr: '韓國', fr: '法國' };
   const marketCurrencies = { tw: 'TWD', us: 'USD', jp: 'JPY', hk: 'HKD', gb: 'GBP', de: 'EUR', ca: 'CAD', au: 'AUD', in: 'INR', sg: 'SGD', kr: 'KRW', fr: 'EUR' };
   const holdingMarket = (item) => item?.market || 'tw';
+  const overviewMarketLabel = (market) => market === 'all' ? '全部市場' : marketLabels[market];
+  const holdingsForOverview = (market) => market === 'all' ? state.holdings : state.holdings.filter((item) => holdingMarket(item) === market);
   const holdingCurrency = (item) => {
     if (holdingMarket(item) === 'tw') return 'TWD';
     if (item?.currency === 'GBp') return 'GBX';
@@ -293,29 +306,57 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     renderStockWatchlist(); renderEvents(); applyEyeComfort();
     void dividendTracker.refresh();
   }
+  function overviewFxCurrencies(market, holdings) {
+    const currencies = new Set(holdings.map(holdingCurrency));
+    if (!holdings.length && market !== 'all') currencies.add(marketCurrencies[market]);
+    return [...currencies].filter((currency) => currency !== 'TWD').sort();
+  }
+  function renderOverviewFx(market, holdings) {
+    const currencies = overviewFxCurrencies(market, holdings);
+    $('overviewFx').hidden = !currencies.length;
+    if (!currencies.length) return;
+    const rates = overviewFx.rates;
+    const available = currencies.filter((currency) => amountInTwd(1, currency, rates) != null);
+    const missing = currencies.filter((currency) => !available.includes(currency));
+    $('overviewFxRates').innerHTML = available.map((currency) => {
+      const { rate, date } = rates[currency];
+      const formatted = rate.toLocaleString('zh-TW', { maximumSignificantDigits: 6 });
+      return `<li><b>1 ${esc(currency)} ≈ NT$ ${esc(formatted)}</b><time datetime="${esc(date)}">${esc(date)}</time></li>`;
+    }).join('');
+    $('overviewFxStatus').textContent = [
+      available.length ? (overviewFx.source || '') : '',
+      overviewFxJob ? '更新中' : fxFailed || overviewFx.stale ? (available.length ? '沿用上次匯率' : '暫無匯率資料') : ''
+    ].filter(Boolean).join(' · ');
+    const excluded = missing.map((currency) => currency || '幣別未填').join('、');
+    $('overviewFxBasis').textContent = [
+      excluded ? `${excluded} ${overviewFxJob ? '等待匯率' : '缺少可用匯率'}${holdings.length ? '，相關持倉未計入台幣合計' : ''}。` : '',
+      available.length && holdings.length ? '市值、成本與損益按同一參考匯率換算，未計入買入後的匯率變動。' : ''
+    ].filter(Boolean).join(' ');
+  }
   function renderOverviewSummary(market, holdings) {
     const totals = marketTotals(holdings, livePrice, holdingCurrency);
-    if (!totals.size) totals.set(marketCurrencies[market], { cost: 0, value: 0 });
     const priced = holdings.filter((item) => livePrice(item) > 0);
     const pricedTotals = marketTotals(priced, livePrice, holdingCurrency);
-    const groups = [...totals].sort(([a], [b]) => a.localeCompare(b));
+    const consolidated = marketTotalsInTwd(totals, overviewFx.rates);
+    const pricedConsolidated = marketTotalsInTwd(pricedTotals, overviewFx.rates);
+    const native = market !== 'all' ? [...totals].filter(([currency]) => currency !== 'TWD').sort(([a], [b]) => a.localeCompare(b)) : [];
     const fields = {
       marketValue: (row, pricedRow) => pricedRow?.value,
-      costValue: (row) => row.cost,
+      costValue: (row) => row?.cost,
       totalPnl: (row, pricedRow) => pricedRow ? pricedRow.value - pricedRow.cost : null
     };
     for (const [id, amount] of Object.entries(fields)) {
-      $(id).innerHTML = groups.map(([currency, row]) => {
-        const value = amount(row, pricedTotals.get(currency));
-        const color = id === 'totalPnl' ? (value < 0 ? 'negative' : value > 0 ? 'positive' : '') : '';
-        const formatted = value == null ? (groups.length > 1 && currency ? currency + ' —' : '—') : currencyMoney(value, currency);
-        return `<span class="${color}">${esc(formatted)}</span>`;
-      }).join('');
-      $(id).classList.toggle('metric-breakdown', groups.length > 1);
+      const value = amount(consolidated, pricedConsolidated);
+      $(id).textContent = value == null ? (!holdings.length && id === 'costValue' ? money(0) : '—') : money(value);
+      if (id === 'totalPnl') $(id).className = `metric ${pnlClass(value)}`;
+      $(id + 'Native').textContent = native.flatMap(([currency, row]) => {
+        const original = amount(row, pricedTotals.get(currency));
+        return original == null ? [] : [currencyMoney(original, currency) + (currency ? '' : '（幣別未填）')];
+      }).join(' · ');
     }
-    const row = pricedTotals.get(groups[0][0]);
+    const row = pricedConsolidated ?? (native.length === 1 ? pricedTotals.get(native[0][0]) : null);
     const ratio = row?.cost ? (row.value - row.cost) / row.cost * 100 : 0;
-    $('totalPnlPct').hidden = groups.length > 1 || !row?.cost;
+    $('totalPnlPct').hidden = !row?.cost;
     $('totalPnlPct').textContent = pct(ratio);
     $('totalPnlPct').classList.toggle('negative', ratio < 0);
     const fallback = priced.filter((item) => !holdingQuote(item)).length;
@@ -323,34 +364,41 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     $('marketValueBasis').textContent = [fallback ? `${fallback} 筆使用備用價` : '', missing ? `${missing} 筆尚無價格` : ''].filter(Boolean).join(' · ');
     $('pnlBasis').textContent = missing ? '僅計入有價格的持倉' : '未扣賣出費用';
     $('overviewTaiwanTotals').hidden = market !== 'tw';
-    $('overviewCurrency').textContent = [marketLabels[market], groups.map(([currency]) => currency || '幣別未填').join('／')].join(' · ');
+    $('overviewCurrency').textContent = `${overviewMarketLabel(market)} · TWD`;
+    renderOverviewFx(market, holdings);
   }
   function renderOverviewQuoteStatus() {
     const market = $('overviewMarketFilter').value;
     const taiwan = market === 'tw';
-    const holdings = state.holdings.filter((item) => holdingMarket(item) === market);
+    const all = market === 'all';
+    const holdings = holdingsForOverview(market);
     const quotes = holdings.map(holdingQuote).filter(Boolean);
     if (taiwan && !quotes.length) quotes.push(...quoteMap.values());
     const dates = [...new Set(quotes.map((quote) => String(quote.datetime || quote.date || '').slice(0, 10)).filter(Boolean))].sort();
     const range = dates.length > 1 ? `${dates[0]} 至 ${dates.at(-1)}` : dates[0] || '日期未提供';
     const updating = overviewQuoteJobs.has(market);
-    const headline = taiwan
-      ? quotes.length ? `TWSE／TPEx · 收盤 ${range}` : taiwanQuoteFreshness.label
-      : quotes.length ? `Twelve Data · 報價 ${range}` : holdings.length ? '尚未取得海外報價' : '尚無此市場持股';
+    const headline = taiwan ? (quotes.length ? `TWSE／TPEx · 收盤 ${range}` : taiwanQuoteFreshness.label)
+      : quotes.length ? `${all ? '最近可用報價' : 'Twelve Data · 報價'} ${range}`
+        : holdings.length ? '尚未取得持股報價' : '尚無持股';
     const previous = quotes.length > 0;
     const taiwanStatus = taiwanQuoteFreshness.state;
     const note = updating || (taiwan && taiwanStatus === 'loading') ? '更新中'
       : taiwan && taiwanStatus === 'stale' ? '沿用快取'
       : taiwan && taiwanStatus === 'error' ? '更新有異常' : '';
     $('overviewQuoteHeadline').textContent = previous && note ? `${headline} · ${note}` : updating ? '行情更新中' : headline;
-    $('quoteStatus').hidden = !taiwan;
-    const overseasStatus = overviewQuoteStatus.get(market) || '';
+    const hasTaiwan = taiwan || (all && holdings.some((item) => holdingMarket(item) === 'tw'));
+    $('quoteStatus').hidden = !hasTaiwan;
+    const overseasHoldings = holdings.filter((item) => holdingMarket(item) !== 'tw');
+    const overseasStatus = all
+      ? [...new Set(overseasHoldings.map(holdingMarket))].map((key) => overviewQuoteStatus.get(key)).filter(Boolean).join(' ')
+      : overviewQuoteStatus.get(market) || '';
     $('overviewMarketStatus').textContent = overseasStatus;
     $('overviewMarketStatus').hidden = taiwan || !overseasStatus;
-    $('overseasQuoteNote').hidden = taiwan;
+    $('overseasQuoteNote').hidden = taiwan || (all && !overseasHoldings.length);
     const status = taiwan ? taiwanQuoteFreshness : {
-      state: updating ? 'loading' : overseasStatus.includes('未更新：') ? 'error' : quotes.length ? 'fresh' : 'pending',
-      label: updating ? `${marketLabels[market]}行情更新中` : quotes.length ? `${marketLabels[market]}報價 · ${dates.at(-1) || '日期未提供'}` : `${marketLabels[market]}行情待更新`,
+      state: updating ? 'loading' : overseasStatus.includes('未更新：') || (hasTaiwan && taiwanStatus === 'error') ? 'error'
+        : hasTaiwan && taiwanStatus === 'stale' ? 'stale' : quotes.length ? 'fresh' : 'pending',
+      label: updating ? `${overviewMarketLabel(market)}行情更新中` : quotes.length ? `${overviewMarketLabel(market)}報價 · ${dates.at(-1) || '日期未提供'}` : `${overviewMarketLabel(market)}行情待更新`,
       title: overseasStatus || headline
     };
     const badge = $('quoteFreshnessBadge');
@@ -358,9 +406,9 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     badge.textContent = status.label;
     badge.title = status.title || status.label;
     $('refreshQuotes').hidden = !taiwan;
-    $('refreshMarketHoldings').hidden = taiwan || !holdings.some((item) => item.symbol && (item.micCode || item.exchange));
-    $('refreshMarketHoldings').disabled = updating;
-    $('refreshMarketHoldings').textContent = updating ? '更新中…' : '↻ 更新行情';
+    $('refreshMarketHoldings').hidden = taiwan || (all && !holdings.length);
+    $('refreshMarketHoldings').disabled = updating || Boolean(overviewFxJob);
+    $('refreshMarketHoldings').textContent = updating || overviewFxJob ? '更新中…' : '↻ 更新資料';
   }
   function overviewPosition(item) {
     const quote = holdingQuote(item);
@@ -384,14 +432,16 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
   }
   function renderOverviewHoldings() {
     const market = $('overviewMarketFilter').value;
-    const marketHoldings = state.holdings.filter((item) => holdingMarket(item) === market);
+    const all = market === 'all';
+    const marketHoldings = holdingsForOverview(market);
     renderOverviewSummary(market, marketHoldings);
     renderOverviewQuoteStatus();
     const { key, descending } = overviewSort;
     const rows = marketHoldings.map(overviewPosition).sort((a, b) => {
-      const group = a.currency.localeCompare(b.currency);
-      if (group && ['cost', 'price', 'value', 'pnl'].includes(key)) return group;
-      const left = a[key], right = b[key];
+      const monetary = ['cost', 'price', 'value', 'pnl'].includes(key);
+      if (!all && monetary && a.currency !== b.currency) return a.currency.localeCompare(b.currency);
+      const comparable = (row) => all && monetary ? amountInTwd(row[key], row.currency, overviewFx.rates) : row[key];
+      const left = comparable(a), right = comparable(b);
       if (left == null || right == null) return Number(left == null) - Number(right == null);
       const order = key === 'symbol' ? (left || a.name).localeCompare(right || b.name, 'zh-TW') : left - right;
       return (descending ? -order : order) || a.name.localeCompare(b.name, 'zh-TW');
@@ -401,7 +451,7 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     $('overviewColumns').hidden = !rows.length;
     $('overviewTableHelp').hidden = !rows.length || $('overviewColumns').getAttribute('aria-expanded') !== 'true';
     $('overviewEmpty').hidden = Boolean(rows.length);
-    $('overviewEmpty').textContent = rows.length ? '' : `尚無${marketLabels[market]}持股。可使用上方「新增持股」。`;
+    $('overviewEmpty').textContent = rows.length ? '' : `尚無${all ? '' : overviewMarketLabel(market)}持股。可使用上方「新增持股」。`;
     for (const button of $('overviewTable').querySelectorAll('[data-desk-sort]')) {
       const header = button.closest('th');
       if (button.dataset.deskSort === key) header.setAttribute('aria-sort', descending ? 'descending' : 'ascending');
@@ -411,11 +461,15 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     $('overviewHoldings').innerHTML = rows.map((row) => {
       const { item, symbol, name, shares, cost, price, value, pnl, pnlPct, currency } = row;
       const valueText = (amount) => amount == null ? '—' : esc(currencyMoney(amount, currency));
+      const twdLine = (amount) => {
+        const converted = currency !== 'TWD' ? amountInTwd(amount, currency, overviewFx.rates) : null;
+        return converted == null ? '' : `<small>約 ${esc(money(converted))}</small>`;
+      };
       return `<tr>
-        <th scope="row"><button type="button" class="desk-position-link" data-desk-position="${esc(item.id)}">${symbol ? `<strong>${esc(symbol)}</strong>` : ''}<span>${esc(name)}</span></button></th>
+        <th scope="row"><button type="button" class="desk-position-link" data-desk-position="${esc(item.id)}">${symbol ? `<strong>${esc(symbol)}</strong>` : ''}<span>${esc(name)}</span></button>${all ? `<small>${esc(marketLabels[holdingMarket(item)] || '其他市場')}</small>` : ''}</th>
         <td>${shares.toLocaleString('zh-TW')}</td><td>${valueText(cost)}</td>
         <td title="${esc(overviewPriceSource(row))}">${valueText(price)}${!row.quote && price != null ? '<small>備用價</small>' : ''}</td>
-        <td>${valueText(value)}</td><td class="${pnlClass(pnl)}">${valueText(pnl)}${pnlPct == null ? '' : `<small>${pct(pnlPct)}</small>`}</td>
+        <td>${valueText(value)}${twdLine(value)}</td><td class="${pnlClass(pnl)}">${valueText(pnl)}${twdLine(pnl)}${pnlPct == null ? '' : `<small>${pct(pnlPct)}</small>`}</td>
       </tr>`;
     }).join('');
     if (focusedId) [...$('overviewHoldings').querySelectorAll('button')].find((button) => button.dataset.deskPosition === focusedId)?.focus({ preventScroll: true });
@@ -497,10 +551,54 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     const headers = data?.session?.access_token ? { Authorization: `Bearer ${data.session.access_token}` } : {};
     return fetch(url, { cache: 'no-store', headers });
   }
-  function refreshSelectedMarketHoldings(force = false) {
+  function refreshOverviewData(force = false) {
     const market = $('overviewMarketFilter').value;
-    if (market === 'tw' || overviewQuoteJobs.has(market)) return;
-    const holdings = state.holdings.filter((item) => holdingMarket(item) === market && item.symbol && (item.micCode || item.exchange));
+    const holdings = holdingsForOverview(market);
+    if (market === 'tw') {
+      if (force || Date.now() - lastQuoteFetchAt > 60000) return refreshQuotes();
+      return;
+    }
+    refreshOverviewFx(market, holdings, force);
+    if (market !== 'all') return refreshMarketQuotes(market, force);
+    if (overviewQuoteJobs.has('all')) return overviewQuoteJobs.get('all');
+    const markets = [...new Set(holdings.map(holdingMarket))].filter((key) => Object.hasOwn(marketCurrencies, key));
+    const overseas = markets.filter((key) => key !== 'tw');
+    const taiwanJob = markets.includes('tw') && (force || Date.now() - lastQuoteFetchAt > 60000) ? refreshQuotes() : null;
+    if (!overseas.length && !taiwanJob) return;
+    const job = (async () => {
+      for (const key of overseas) await refreshMarketQuotes(key, force);
+      await taiwanJob;
+    })().finally(() => {
+      overviewQuoteJobs.delete('all');
+      renderOverviewQuoteStatus();
+    });
+    overviewQuoteJobs.set('all', job);
+    renderOverviewQuoteStatus();
+    return job;
+  }
+  function refreshOverviewFx(market, holdings, force) {
+    if (overviewFxJob || (!force && Date.now() < nextFxCheckAt) || !overviewFxCurrencies(market, holdings).some(Boolean)) return;
+    overviewFxJob = (async () => {
+      try {
+        const response = await fetch('/api/markets/exchange-rates', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+        const data = await response.json();
+        if (!response.ok || !data.rates) throw new Error('匯率暫時無法取得。');
+        overviewFx = data;
+        fxFailed = false;
+      } catch {
+        fxFailed = true;
+        if (Date.now() - Date.parse(overviewFx.updatedAt) >= 7 * 24 * 60 * 60 * 1000) overviewFx = { rates: {} };
+      } finally {
+        nextFxCheckAt = Date.now() + (fxFailed || overviewFx.stale ? 60000 : 30 * 60000);
+        overviewFxJob = null;
+        renderOverviewHoldings();
+      }
+    })();
+    renderOverviewHoldings();
+  }
+  function refreshMarketQuotes(market, force) {
+    if (overviewQuoteJobs.has(market)) return overviewQuoteJobs.get(market);
+    const holdings = holdingsForOverview(market).filter((item) => item.symbol && (item.micCode || item.exchange));
     const pending = new Map(holdings.map((item) => [internationalQuoteKey(item), item]));
     if (!force) for (const key of pending.keys()) {
       if (Date.now() - (internationalQuoteMap.get(key)?.fetchedAt || 0) < 60000) pending.delete(key);
@@ -525,7 +623,8 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
       render();
     });
     overviewQuoteJobs.set(market, job);
-    renderOverviewHoldings();
+    renderOverviewQuoteStatus();
+    return job;
   }
   function renderInternationalSearch(data, query) {
     if (!data.results.length) {
@@ -939,6 +1038,7 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     const source = item || prefill, market = holdingMarket(source);
     $('holdingMarket').value = market; $('holdingSymbol').value = source?.symbol || ''; $('holdingExchange').value = source?.exchange || ''; $('holdingMicCode').value = source?.micCode || ''; $('holdingCurrency').value = holdingCurrency(source);
     $('holdingMarketInfo').textContent = market === 'tw' ? '台灣持股 · 金額以新台幣顯示' : (marketLabels[market] || '海外') + '持股 · ' + holdingCurrency(source) + ' · 海外行情會以各自幣別計算';
+    $('holdingOverseasLink').hidden = Boolean(source) || $('overviewMarketFilter').value !== 'all';
     $('holdingNameHelp').textContent = market === 'tw' ? '請填 4–6 碼股票代號，才能自動比對行情。' : '已從海外個股查詢帶入市場與代號；持有股數與平均成本請自行填寫。';
     $('avgCost').placeholder = market === 'tw' ? '850' : '每股買入成本';
     $('currentPrice').placeholder = market === 'tw' ? '900' : '每股備用價格';
@@ -1021,7 +1121,7 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
   });
   $('addHoldingTop').addEventListener('click', () => {
     const market = $('overviewMarketFilter').value;
-    if (market === 'tw') openHolding();
+    if (market === 'tw' || market === 'all') openHolding();
     else {
       $('stockLookupMarket').value = market;
       $('stockLookupMarket').dispatchEvent(new Event('change'));
@@ -1029,14 +1129,22 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
       $('stockLookupInput').focus();
     }
   });
+  $('holdingOverseasLink').addEventListener('click', (event) => {
+    event.preventDefault();
+    $('holdingDialog').close();
+    const market = $('stockLookupMarket');
+    if (market.value === 'tw') market.value = 'us';
+    market.dispatchEvent(new Event('change'));
+    showPage('stockDesk', true);
+    market.focus();
+  });
   $('addPrice').addEventListener('click', openPrice);
   setupStockLookupMarkets();
   $('overviewMarketFilter').addEventListener('change', () => {
     renderOverviewHoldings();
-    if ($('overviewMarketFilter').value === 'tw' && Date.now() - lastQuoteFetchAt > 60000) refreshQuotes();
-    else refreshSelectedMarketHoldings();
+    refreshOverviewData();
   });
-  $('refreshMarketHoldings').addEventListener('click', () => refreshSelectedMarketHoldings(true));
+  $('refreshMarketHoldings').addEventListener('click', () => refreshOverviewData(true));
   $('overviewColumns').addEventListener('click', (event) => {
     const button = event.currentTarget;
     const expanded = button.getAttribute('aria-expanded') === 'false';
@@ -1061,12 +1169,16 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     const row = overviewPosition(item);
     $('overviewHoldingIdentity').textContent = [row.symbol, marketLabels[holdingMarket(item)], row.currency, item.exchange].filter(Boolean).join(' · ');
     $('overviewHoldingTitle').textContent = row.name || row.symbol;
-    const amount = (value) => value == null ? '—' : currencyMoney(value, row.currency);
+    const amount = (value, convert = false) => {
+      if (value == null) return '—';
+      const twd = convert && row.currency !== 'TWD' ? amountInTwd(value, row.currency, overviewFx.rates) : null;
+      return currencyMoney(value, row.currency) + (twd == null ? '' : ` · 約 ${money(twd)}`);
+    };
     const stats = [
       ['持有股數', row.shares.toLocaleString('zh-TW')],
       ['每股均價', amount(row.cost)], ['最新價格', amount(row.price)],
-      ['持倉市值', amount(row.value)], ['投入成本', amount(row.shares * row.cost)],
-      ['未實現損益', [amount(row.pnl), row.pnlPct == null ? '' : pct(row.pnlPct)].filter(Boolean).join(' · '), pnlClass(row.pnl)]
+      ['持倉市值', amount(row.value, true)], ['投入成本', amount(row.shares * row.cost, true)],
+      ['未實現損益', [amount(row.pnl, true), row.pnlPct == null ? '' : pct(row.pnlPct)].filter(Boolean).join(' · '), pnlClass(row.pnl)]
     ];
     $('overviewHoldingStats').innerHTML = stats.map(([label, value, color]) => `<div><dt>${label}</dt><dd class="${color || ''}">${esc(value)}</dd></div>`).join('');
     $('overviewHoldingSource').textContent = overviewPriceSource(row);
@@ -1168,10 +1280,10 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     if (!item.name || item.shares <= 0 || item.cost < 0 || item.price < 0) return showToast('請檢查輸入內容。');
     if (item.market !== 'tw' && (!item.symbol || !(item.exchange || item.micCode) || !holdingCurrency(item))) return showToast('請重新查詢海外股票，確認交易所與幣別。');
     const index = state.holdings.findIndex((row) => row.id === id); if (index >= 0) state.holdings[index] = item; else state.holdings.push(item);
-    if (item.market !== 'tw') $('overviewMarketFilter').value = item.market;
+    if (item.market !== 'tw' && $('overviewMarketFilter').value !== 'all') $('overviewMarketFilter').value = item.market;
     persist(); render(); $('holdingDialog').close(); showToast('持股已儲存。');
     if (item.market === 'tw') refreshQuotes();
-    else refreshSelectedMarketHoldings();
+    else refreshOverviewData();
   });
   $('priceForm').addEventListener('submit', (event) => {
     event.preventDefault(); const row = { id: crypto.randomUUID(), stock: $('priceStock').value.trim(), date: $('priceDate').value, price: num($('observedPrice').value), note: $('priceNote').value.trim() };
@@ -2121,10 +2233,7 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     $('breadcrumbGroup').textContent = activeNavGroup?.querySelector('summary').textContent || '端股';
     document.querySelector('.breadcrumb b').textContent = pageTitles[page];
     if (updateHash && location.hash !== `#${page}`) history.pushState(null, '', `#${page}`);
-    if (page === 'overview' && servicesStarted) {
-      if ($('overviewMarketFilter').value === 'tw' && Date.now() - lastQuoteFetchAt > 60000) refreshQuotes();
-      else refreshSelectedMarketHoldings();
-    }
+    if (page === 'overview' && servicesStarted) refreshOverviewData();
     if (window.scrollY > 0) window.scrollTo(0, 0);
   }
   function setMobileNav(open) {

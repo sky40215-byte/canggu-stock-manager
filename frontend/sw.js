@@ -1,16 +1,17 @@
-const CACHE_NAME = 'canggu-app-shell-v36';
+const CACHE_NAME = 'canggu-app-shell-v37';
 const APP_SHELL = [
   '/',
   '/index.html',
   '/styles.css?v=20261128d',
-  '/workbench.css?v=20261128e',
-  '/app.js?v=20261128d',
+  '/workbench.css?v=20261128f',
+  '/app.js?v=20261128e',
   '/cash-dividends.js?v=20261128d',
   '/market-performance.js?v=20261128c',
   '/account-auth.js?v=20261128b',
   '/holding-import-dialog.js?v=20261126h',
   '/holding-image-import.js?v=20261126h',
   '/portfolio-math.js?v=20261125d',
+  '/portfolio-math.js?v=20261128e',
   '/scenario-compare.js?v=20261126k',
   '/portfolio-stress.js?v=20261126k',
   '/quick-search.js?v=20261125d',

@@ -73,3 +73,21 @@ export function marketTotals(holdings, priceFor, currencyFor) {
   }
   return totals;
 }
+
+export function amountInTwd(amount, currency, rates) {
+  const rate = currency === 'TWD' ? 1 : rates[currency]?.rate;
+  return Number.isFinite(amount) && Number.isFinite(rate) && rate > 0 ? amount * rate : null;
+}
+
+export function marketTotalsInTwd(totals, rates) {
+  let result = null;
+  for (const [currency, { cost, value }] of totals) {
+    const twdCost = amountInTwd(cost, currency, rates);
+    const twdValue = amountInTwd(value, currency, rates);
+    if (twdCost == null || twdValue == null) continue;
+    result ??= { cost: 0, value: 0 };
+    result.cost += twdCost;
+    result.value += twdValue;
+  }
+  return result;
+}

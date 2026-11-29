@@ -13,7 +13,7 @@
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
   <title>端股｜個人股票管理</title>
   <link rel="stylesheet" href="styles.css?v=20261128d">
-  <link rel="stylesheet" href="workbench.css?v=20261128e">
+  <link rel="stylesheet" href="workbench.css?v=20261128f">
 </head>
 <body>
   <div id="appShell" class="app-shell" hidden>
@@ -87,7 +87,7 @@
           <h1 id="overviewTitle">投資總覽</h1>
           <div class="overview-hero-actions">
             <label for="overviewMarketFilter">市場</label>
-            <select id="overviewMarketFilter"><option value="tw">台灣</option><option value="us">美國</option><option value="jp">日本</option><option value="hk">香港</option><option value="gb">英國</option><option value="de">德國</option><option value="ca">加拿大</option><option value="au">澳洲</option><option value="in">印度</option><option value="sg">新加坡</option><option value="kr">韓國</option><option value="fr">法國</option></select>
+            <select id="overviewMarketFilter"><option value="all">全部市場</option><option value="tw" selected>台灣</option><option value="us">美國</option><option value="jp">日本</option><option value="hk">香港</option><option value="gb">英國</option><option value="de">德國</option><option value="ca">加拿大</option><option value="au">澳洲</option><option value="in">印度</option><option value="sg">新加坡</option><option value="kr">韓國</option><option value="fr">法國</option></select>
             <button class="primary-button" id="addHoldingTop" type="button">＋ 新增持股</button>
           </div>
         </header>
@@ -105,10 +105,16 @@
           <button class="desk-text-button" id="refreshMarketHoldings" type="button" hidden>↻ 更新行情</button>
         </div>
 
+        <div id="overviewFx" class="desk-fx" hidden>
+          <div class="desk-fx-heading"><strong>參考匯率</strong><span id="overviewFxStatus" role="status"></span></div>
+          <ul id="overviewFxRates" aria-label="換算方向為原幣兌新台幣"></ul>
+          <small id="overviewFxBasis"></small>
+        </div>
+
         <div id="summaryGrid" class="desk-summary" aria-label="資產摘要">
-          <article><div>持倉市值</div><div class="metric" id="marketValue">—</div><small id="marketValueBasis"></small></article>
-          <article><div>投入成本</div><div class="metric" id="costValue">—</div></article>
-          <article><div>未實現損益</div><div class="metric" id="totalPnl">—</div><div class="desk-pnl-note"><span id="totalPnlPct" class="pnl-pill" hidden></span><small id="pnlBasis"></small></div></article>
+          <article><div>持倉市值</div><div class="metric" id="marketValue">—</div><small class="desk-native-amount" id="marketValueNative"></small><small id="marketValueBasis"></small></article>
+          <article><div>投入成本</div><div class="metric" id="costValue">—</div><small class="desk-native-amount" id="costValueNative"></small></article>
+          <article><div>未實現損益</div><div class="metric" id="totalPnl">—</div><small class="desk-native-amount" id="totalPnlNative"></small><div class="desk-pnl-note"><span id="totalPnlPct" class="pnl-pill" hidden></span><small id="pnlBasis"></small></div></article>
         </div>
 
         <section id="portfolioSnapshot" class="desk-positions" aria-labelledby="deskPositionsTitle">
@@ -255,7 +261,7 @@
     </main>
   </div>
 
-  <dialog id="holdingDialog" class="modal"><form id="holdingForm" method="dialog"><div class="modal-heading"><div><h2 id="holdingDialogTitle">新增持股</h2></div><button type="button" class="close-button" data-close="holdingDialog" aria-label="關閉">×</button></div><input type="hidden" id="holdingId"><input type="hidden" id="holdingMarket" value="tw"><input type="hidden" id="holdingSymbol"><input type="hidden" id="holdingExchange"><input type="hidden" id="holdingMicCode"><input type="hidden" id="holdingCurrency" value="TWD"><small id="holdingMarketInfo" class="holding-market-info">台灣持股 · 金額以新台幣顯示</small><label>股票代號或名稱<input id="stockName" required maxlength="80" placeholder="例如：2330 台積電"><small id="holdingNameHelp">請填 4–6 碼股票代號，才能自動比對行情。海外持股請至個股查詢選擇股票後加入。</small></label><div class="form-row"><label>持有股數<input id="shares" required type="number" min="0.0001" step="any" placeholder="1000"></label><label>平均成本（每股）<input id="avgCost" required type="number" min="0" step="any" placeholder="850"></label></div><div class="form-row"><label>備用價格（每股）<input id="currentPrice" required type="number" min="0" step="any" placeholder="900"></label><label>目標配置比例（%）<input id="targetWeight" type="number" min="0" max="100" step="0.1" placeholder="例如：20"></label></div><small>行情服務暫時無資料時，以備用價格估值。目標比例可留空。</small><div class="modal-actions"><button type="button" class="secondary-button" data-close="holdingDialog">取消</button><button type="submit" class="primary-button">儲存持股</button></div></form></dialog>
+  <dialog id="holdingDialog" class="modal"><form id="holdingForm" method="dialog"><div class="modal-heading"><div><h2 id="holdingDialogTitle">新增持股</h2></div><button type="button" class="close-button" data-close="holdingDialog" aria-label="關閉">×</button></div><input type="hidden" id="holdingId"><input type="hidden" id="holdingMarket" value="tw"><input type="hidden" id="holdingSymbol"><input type="hidden" id="holdingExchange"><input type="hidden" id="holdingMicCode"><input type="hidden" id="holdingCurrency" value="TWD"><small id="holdingMarketInfo" class="holding-market-info">台灣持股 · 金額以新台幣顯示</small><a id="holdingOverseasLink" href="#stockDesk" hidden>到個股查詢新增海外持股</a><label>股票代號或名稱<input id="stockName" required maxlength="80" placeholder="例如：2330 台積電"><small id="holdingNameHelp">請填 4–6 碼股票代號，才能自動比對行情。海外持股請至個股查詢選擇股票後加入。</small></label><div class="form-row"><label>持有股數<input id="shares" required type="number" min="0.0001" step="any" placeholder="1000"></label><label>平均成本（每股）<input id="avgCost" required type="number" min="0" step="any" placeholder="850"></label></div><div class="form-row"><label>備用價格（每股）<input id="currentPrice" required type="number" min="0" step="any" placeholder="900"></label><label>目標配置比例（%）<input id="targetWeight" type="number" min="0" max="100" step="0.1" placeholder="例如：20"></label></div><small>行情服務暫時無資料時，以備用價格估值。目標比例可留空。</small><div class="modal-actions"><button type="button" class="secondary-button" data-close="holdingDialog">取消</button><button type="submit" class="primary-button">儲存持股</button></div></form></dialog>
 
   <dialog id="transactionDialog" class="modal"><form id="transactionForm" method="dialog"><div class="modal-heading"><div><h2>新增交易／股利</h2></div><button type="button" class="close-button" data-close="transactionDialog" aria-label="關閉">×</button></div><div class="form-row"><label>類型<select id="transactionType"><option value="buy">買進</option><option value="sell">賣出</option><option value="dividend">股利</option></select></label><label>日期<input id="transactionDate" required type="date"></label></div><label>股票<input id="transactionStock" required list="stockOptions" placeholder="例如：2330 台積電"></label><div class="form-row"><label>股數<input id="transactionShares" required type="number" min="0.0001" step="any"></label><label id="transactionPriceLabel">成交價（每股）<input id="transactionPrice" required type="number" min="0" step="any"></label></div><div class="form-row"><label>手續費<input id="transactionFees" type="number" min="0" step="any" value="0"></label><label>交易稅<input id="transactionTax" type="number" min="0" step="any" value="0"></label></div><label>備註（選填）<input id="transactionNote" maxlength="120" placeholder="例如：定期定額"></label><div class="modal-actions"><button type="button" class="secondary-button" data-close="transactionDialog">取消</button><button type="submit" class="primary-button">儲存紀錄</button></div></form></dialog>
   <dialog id="dividendReviewDialog" class="modal" aria-labelledby="dividendReviewTitle">
@@ -399,6 +405,6 @@
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script type="module" src="app.js?v=20261128d"></script>
+  <script type="module" src="app.js?v=20261128e"></script>
 </body>
 </html>
