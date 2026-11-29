@@ -9,6 +9,7 @@ import { topupApiResult } from '../frontend/portfolio-math.js';
 import { dividendDate, normalizeCashDividends } from '../frontend/cash-dividends.js';
 import { companyProfiles, eventCandidates, findCompanyMentions, researchModelContext } from './international-events.mjs';
 import { holdingVisionModels, holdingVisionRequest, holdingVisionRows, isHoldingJpeg, maxHoldingImageLength, openAIHoldingRateError } from './holding-vision.mjs';
+import { requestGeminiReply } from './gemini-transport.mjs';
 
 const BACKEND_ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const PROJECT_ROOT = resolve(BACKEND_ROOT, '..');
@@ -43,7 +44,9 @@ const PORT = Number(process.env.CANGGU_PORT || process.env.PORT || 4174);
 const FUGLE_API_KEY = process.env.FUGLE_API_KEY || '';
 const TWELVE_DATA_API_KEY = process.env.TWELVE_DATA_API_KEY || '';
 const FINMIND_TOKEN = process.env.FINMIND_TOKEN || '';
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash';
+const GEMINI_FALLBACK_MODEL = (process.env.GEMINI_FALLBACK_MODEL ?? 'gemini-3.5-flash-lite').trim();
 const OPENAI_API_KEY = (process.env.OPENAI_API_KEY || '').trim();
 const AI_PROVIDER = (process.env.AI_PROVIDER || 'gemini').toLowerCase();
 const OLLAMA_BASE_URL = (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').replace(/\/$/, '');
@@ -648,7 +651,7 @@ function fugleAssistantAnswer(marketContext) {
   return lines.join('\n');
 }
 function postGemini(model, body, timeout = 30000) {
-  return fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+  return fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST', signal: AbortSignal.timeout(timeout),
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
     body
@@ -660,26 +663,20 @@ async function askGemini(messages, topic, marketContext = '', outputFormat = 'te
     contents: messages.map((item) => ({ role: item.role === 'assistant' ? 'model' : 'user', parts: [{ text: item.content }] })),
     generationConfig: { maxOutputTokens: outputFormat === 'json' ? 1800 : 900, temperature: 0.5, ...(outputFormat === 'json' ? { responseMimeType: 'application/json' } : {}) }
   });
-  let response, data = {};
-  // 503 means the selected model is temporarily overloaded. Retry briefly before
-  // reporting the upstream status so transient capacity spikes do not fail immediately.
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      response = await postGemini('gemini-3.8-flash', requestBody);
-    } catch (error) {
-      throw Object.assign(new Error('目前無法連線到 Gemini。請稍後再試；也可以切換到 Ollama。'), { status: 503, cause: error });
-    }
-    data = await response.json().catch(() => ({}));
-    if (response.status !== 503 || attempt === 2) break;
-    const retryAfter = Number(response.headers.get('retry-after'));
-    const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
-      ? Math.min(retryAfter * 1000, 5000)
-      : 800 * (2 ** attempt) + Math.floor(Math.random() * 300);
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs));
+  let reply;
+  try {
+    reply = await requestGeminiReply(postGemini, GEMINI_MODEL, GEMINI_FALLBACK_MODEL, requestBody);
+  } catch (error) {
+    const timedOut = ['TimeoutError', 'AbortError'].includes(error.name);
+    const message = timedOut
+      ? 'Gemini 回應逾時，請稍後重送，或改選 Ollama。'
+      : '目前無法連線到 Gemini。請稍後再試，或改選 Ollama。';
+    throw Object.assign(new Error(message), { status: timedOut ? 504 : 503, cause: error });
   }
+  const { response, data } = reply;
   if (!response.ok) {
     const detail = String(data.error?.message || '').replace(/[\r\n]+/g, ' ').slice(0, 260);
-    const status = response.status === 429 || response.status === 503 ? response.status : 502;
+    const status = [429, 503, 504].includes(response.status) ? response.status : 502;
     const message = response.status === 400
       ? `Gemini 請求格式或模型設定有誤（400）${detail ? `：${detail}` : '；請確認目前使用的模型與 API 權限。'}`
       : response.status === 401 || response.status === 403
@@ -689,11 +686,11 @@ async function askGemini(messages, topic, marketContext = '', outputFormat = 'te
           : response.status === 429
             ? `Gemini 配額或請求頻率已達限制（429）${detail ? `：${detail}` : '；請稍後再試或查看 API 配額。'}`
             : response.status === 503
-              ? `Gemini 3.8 Flash 目前忙碌（503），系統已自動重試仍未成功。這是 Gemini 服務暫時過載，請稍後重送，或改選 Ollama。${detail ? `（${detail}）` : ''}`
+              ? `Gemini 目前忙碌（503），請稍後重送，或改選 Ollama。${detail ? `（${detail}）` : ''}`
               : `Gemini 暫時回應錯誤（${response.status}）${detail ? `：${detail}` : '；請稍後再試。'}`;
     throw Object.assign(new Error(message), { status });
   }
-  const answer = removeInternalReasoning(data.candidates?.[0]?.content?.parts?.map((part) => part.text || '').join(''));
+  const answer = removeInternalReasoning(data.candidates?.[0]?.content?.parts?.filter((part) => !part.thought).map((part) => part.text || '').join(''));
   if (!answer) throw Object.assign(new Error('助理沒有產生回答，請換個方式提問。'), { status: 502 });
   return answer;
 }
@@ -943,7 +940,9 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/assistant/status') return send(res, 200, {
       configured: aiProviderConfigured(AI_PROVIDER),
       provider: AI_PROVIDER === 'ollama' ? 'ollama' : AI_PROVIDER === 'gemini' ? 'gemini' : 'unknown',
-      model: AI_PROVIDER === 'ollama' ? OLLAMA_MODEL : 'Gemini',
+      model: AI_PROVIDER === 'ollama' ? OLLAMA_MODEL : AI_PROVIDER === 'gemini' ? GEMINI_MODEL : 'unknown',
+      geminiModel: GEMINI_MODEL,
+      geminiFallbackModel: GEMINI_FALLBACK_MODEL || null,
       ollamaModel: OLLAMA_MODEL,
       providers: { fugle: aiProviderConfigured('fugle'), ollama: aiProviderConfigured('ollama'), gemini: aiProviderConfigured('gemini') },
       aiMetrics: assistantMetricsSnapshot(),
