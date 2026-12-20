@@ -1,10 +1,12 @@
-const CACHE_NAME = 'canggu-app-shell-v37';
+const CACHE_NAME = 'canggu-app-shell-v38';
 const APP_SHELL = [
   '/',
   '/index.html',
   '/styles.css?v=20261128d',
-  '/workbench.css?v=20261128f',
-  '/app.js?v=20261128e',
+  '/workbench.css?v=20261210a',
+  '/app.js?v=20261210a',
+  '/portfolio-sync.js?v=20261210a',
+  '/assistant-payload.js?v=20261210a',
   '/cash-dividends.js?v=20261128d',
   '/market-performance.js?v=20261128c',
   '/account-auth.js?v=20261128b',

@@ -6,6 +6,8 @@ import { mountHoldingImport } from './holding-import-dialog.js?v=20261126h';
 import { getAccountCallback, mountAccountAuth } from './account-auth.js?v=20261128b';
 import { mountMarketPerformance } from './market-performance.js?v=20261128c';
 import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracker, recordedDividend } from './cash-dividends.js?v=20261128d';
+import { readPortfolioRow, writePortfolioRow } from './portfolio-sync.js?v=20261210a';
+import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
 
 (() => {
   'use strict';
@@ -29,7 +31,59 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
   let toastTimer;
   let supabaseClient = null, cloudUser = null, cloudReady = false, cloudSyncEnabled = false, cloudSyncTimer = null, lastCloudUpdatedAt = '';
   let servicesStarted = false, accountAuth = null, cloudRevision = 0, cloudDirty = false, cloudWrite = null;
+  let cloudSession = 0, cloudSaveFailed = false, cloudConflict = null, cloudDraftKey = '', restoredDraft = null;
+  let backupSnapshot = null;
   const accountStorageKey = (id) => STORAGE_KEY + '.account.' + id;
+  const draftPrefix = (id) => accountStorageKey(id) + '.draft.';
+  const draftPointer = (id) => accountStorageKey(id) + '.activeDraft';
+
+  function readAccountDraft(id) {
+    try {
+      const key = sessionStorage.getItem(draftPointer(id));
+      if (key?.startsWith(draftPrefix(id))) {
+        const raw = localStorage.getItem(key);
+        const draft = JSON.parse(raw || 'null');
+        if (draft?.dirty && !draft.archived && draft.data) {
+          restoredDraft = { key, raw };
+          return draft;
+        }
+      }
+    } catch { /* Other devices and restricted storage may have no active draft. */ }
+    try {
+      const pending = [];
+      for (let n = 0; n < localStorage.length; n += 1) {
+        const key = localStorage.key(n);
+        if (!key?.startsWith(draftPrefix(id))) continue;
+        const raw = localStorage.getItem(key);
+        let draft;
+        try { draft = JSON.parse(raw); } catch { continue; }
+        if (draft?.dirty && !draft.archived && draft.data) pending.push({ key, raw, draft });
+      }
+      pending.sort((a, b) => (b.draft.savedAt || '').localeCompare(a.draft.savedAt || ''));
+      if (pending.length) {
+        restoredDraft = { key: pending[0].key, raw: pending[0].raw };
+        return pending[0].draft;
+      }
+    } catch { /* The account cache remains available. */ }
+    try { return JSON.parse(localStorage.getItem(accountStorageKey(id)) || 'null'); } catch { return null; }
+  }
+  function clearRestoredDraft() {
+    if (restoredDraft && localStorage.getItem(restoredDraft.key) === restoredDraft.raw) localStorage.removeItem(restoredDraft.key);
+    restoredDraft = null;
+  }
+  function savedAccountDrafts(id) {
+    const drafts = [];
+    try {
+      for (let n = 0; n < localStorage.length; n += 1) {
+        const key = localStorage.key(n);
+        if (!key?.startsWith(draftPrefix(id)) || key === cloudDraftKey) continue;
+        let draft;
+        try { draft = JSON.parse(localStorage.getItem(key)); } catch { continue; }
+        if (draft?.data) drafts.push({ ...draft, key });
+      }
+    } catch { /* The active working copy is still visible. */ }
+    return drafts.sort((a, b) => (b.savedAt || '').localeCompare(a.savedAt || ''));
+  }
 
   function loadState() {
     try {
@@ -41,14 +95,40 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
   function persist() {
     if (cloudReady && cloudUser) { cloudRevision += 1; cloudDirty = true; }
     persistLocalOnly();
-    if (cloudSyncEnabled && cloudReady) queueCloudSave();
+    if (cloudSyncEnabled && cloudReady) {
+      renderSyncStatus();
+      queueCloudSave();
+    }
   }
   function persistLocalOnly() {
     try {
-      if (cloudUser) localStorage.setItem(accountStorageKey(cloudUser.id), JSON.stringify({ data: state, updatedAt: lastCloudUpdatedAt, dirty: cloudDirty }));
-      else if (!supabaseClient) localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      if (cloudUser) {
+        const id = cloudUser.id;
+        const copy = { data: state, updatedAt: lastCloudUpdatedAt, dirty: cloudDirty };
+        if (cloudDirty) {
+          cloudDraftKey ||= draftPrefix(id) + crypto.randomUUID();
+          localStorage.setItem(cloudDraftKey, JSON.stringify({ ...copy, savedAt: new Date().toISOString(), archived: false }));
+          try {
+            sessionStorage.setItem(draftPointer(id), cloudDraftKey);
+            clearRestoredDraft();
+          } catch { /* The draft remains discoverable in local storage. */ }
+        } else {
+          const accountKey = accountStorageKey(id);
+          let stored = null;
+          try { stored = JSON.parse(localStorage.getItem(accountKey) || 'null'); } catch { /* Replace malformed cache after clean cloud read. */ }
+          if (stored?.dirty && stableSerialize(normalizePortfolio(stored.data)) !== stableSerialize(state)) {
+            localStorage.setItem(draftPrefix(id) + crypto.randomUUID(), JSON.stringify({ ...stored, archived: true, savedAt: new Date().toISOString() }));
+          }
+          localStorage.setItem(accountKey, JSON.stringify(copy));
+          if (cloudDraftKey) localStorage.removeItem(cloudDraftKey);
+          cloudDraftKey = '';
+          clearRestoredDraft();
+          try { sessionStorage.removeItem(draftPointer(id)); } catch { /* The clean copy is already stored. */ }
+        }
+      } else if (!supabaseClient) localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      return true;
     }
-    catch { showToast('瀏覽器儲存空間不足，請先匯出備份。'); }
+    catch { showToast('本機資料未能儲存，請先匯出加密備份。'); return false; }
   }
   function stableSerialize(value) {
     if (Array.isArray(value)) return `[${value.map(stableSerialize).join(',')}]`;
@@ -70,8 +150,114 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
   function showSyncedApp() {
     $('accountGate').hidden = true; $('appShell').hidden = false; $('logoutBtn').hidden = false;
     accountAuth.setProfile(cloudUser);
-    $('syncBadge').innerHTML = '<i></i>雲端同步已開啟';
-    $('syncBadge').title = lastCloudUpdatedAt ? `最近同步：${new Date(lastCloudUpdatedAt).toLocaleString('zh-TW')}` : '雲端資料同步已啟用';
+    renderSyncStatus();
+  }
+  function renderSyncStatus() {
+    const badge = $('syncBadge');
+    const status = cloudConflict ? '同步有衝突' : cloudSaveFailed ? '暫未同步，請檢查連線' : cloudDirty ? '待同步' : '雲端同步已開啟';
+    badge.innerHTML = '<i></i>' + status;
+    badge.title = lastCloudUpdatedAt ? `目前帳本的雲端版本：${new Date(lastCloudUpdatedAt).toLocaleString('zh-TW')}` : status;
+    const drafts = cloudUser ? savedAccountDrafts(cloudUser.id) : [];
+    const button = $('syncConflictButton');
+    button.hidden = !cloudConflict && !drafts.length;
+    button.textContent = cloudConflict ? '查看同步差異' : '查看本機同步草稿';
+  }
+  function showSyncDetails(target, portfolio, other, versionLabel) {
+    const details = document.createElement('p');
+    details.textContent = versionLabel;
+    const list = document.createElement('ul');
+    const add = (text) => {
+      const item = document.createElement('li');
+      item.textContent = text;
+      list.append(item);
+    };
+    add(`${portfolio.holdings.length} 筆持股、${portfolio.transactions.length} 筆交易與股利`);
+    const groups = [
+      ['transactions', '交易／股利', (row) => row.type === 'dividend'
+        ? `${row.date} ${row.stock} 股利 ${money(netDividend(row))}`
+        : `${row.date} ${row.stock} ${row.type === 'sell' ? '賣出' : '買進'} ${row.shares} 股，每股 ${money(row.price)}，費稅 ${money(num(row.fees) + num(row.tax))}`],
+      ['holdings', '持股', (row) => `${row.name} ${row.shares} 股，平均成本 ${holdingCurrency(row) || '原幣'} ${row.cost}`]
+    ];
+    for (const [field, label, format] of groups) {
+      const otherRows = new Set(other[field].map(stableSerialize));
+      const differences = portfolio[field].filter((row) => !otherRows.has(stableSerialize(row)));
+      for (const row of differences.slice(0, 8)) add(format(row));
+      if (differences.length > 8) add(`另有 ${differences.length - 8} 筆${label}差異，可匯出本機草稿核對。`);
+    }
+    const otherFields = [
+      ['observations', '價格觀察'], ['alerts', '提醒'], ['journal', '投資日誌'],
+      ['watchlist', '自選股'], ['watchlistGroups', '自選分組'], ['events', '公司事件'], ['settings', '帳本設定']
+    ];
+    const changedFields = otherFields.filter(([key]) => stableSerialize(portfolio[key]) !== stableSerialize(other[key]));
+    if (changedFields.length) add(`另有${changedFields.map(([, label]) => label).join('、')}差異。`);
+    target.replaceChildren(details, list);
+  }
+  const syncDate = (version) => version ? new Date(version).toLocaleString('zh-TW') : '尚無雲端版本';
+
+  function renderSyncConflict() {
+    if (!cloudUser) return;
+    const picker = $('syncSavedDrafts');
+    const currentKey = picker.value;
+    const drafts = savedAccountDrafts(cloudUser.id);
+    const options = drafts.map((draft) => new Option(syncDate(draft.savedAt), draft.key));
+    if (cloudConflict) options.unshift(new Option('目前待同步的修改', 'active'));
+    picker.replaceChildren(...options);
+    if (options.some((option) => option.value === currentKey)) picker.value = currentKey;
+    const draft = drafts.find((item) => item.key === picker.value);
+    const local = draft ? normalizePortfolio(draft.data) : state;
+    const remote = cloudConflict ? normalizePortfolio(cloudConflict.row?.data) : state;
+    const base = draft ? draft.updatedAt : lastCloudUpdatedAt;
+    const latest = cloudConflict ? cloudConflict.row?.updated_at : lastCloudUpdatedAt;
+    $('syncSavedDraftsField').hidden = options.length < 2;
+    $('syncUseCloud').hidden = !cloudConflict || Boolean(draft);
+    $('syncExportDraft').disabled = !options.length;
+    $('syncConflictRemoteTitle').textContent = cloudConflict || !cloudDirty ? '雲端帳本' : '目前帳本';
+    $('syncConflictMessage').textContent = cloudConflict
+      ? '偵測到另一份雲端版本，已暫停同步。核對後可保留草稿、載入雲端帳本，再補回需要的紀錄。'
+      : '草稿保存在這個瀏覽器。可以比較紀錄，或匯出加密備份。';
+    showSyncDetails($('syncConflictLocal'), local, remote, `修改時的雲端版本 ${syncDate(base)}`);
+    showSyncDetails($('syncConflictRemote'), remote, local, `雲端版本 ${syncDate(latest)}`);
+  }
+
+  async function useCloudVersion() {
+    if (!cloudUser || !cloudConflict || $('syncSavedDrafts').value !== 'active') return;
+    const { id } = cloudUser;
+    const sessionId = cloudSession;
+    const reviewed = cloudConflict.row?.updated_at || '';
+    const button = $('syncUseCloud');
+    const message = $('syncConflictMessage');
+    button.disabled = true;
+    try {
+      const row = await readPortfolioRow(supabaseClient, id);
+      if (cloudUser?.id !== id || sessionId !== cloudSession || !$('syncConflictDialog').open || $('syncSavedDrafts').value !== 'active') return;
+      const version = row?.updated_at || '';
+      if (version !== reviewed) {
+        cloudConflict = { row };
+        renderSyncConflict();
+        message.textContent = '雲端帳本剛更新，請核對畫面上的新版本，再確認一次。';
+        return;
+      }
+      const archiveKey = cloudDraftKey || draftPrefix(id) + crypto.randomUUID();
+      const archive = { data: state, updatedAt: lastCloudUpdatedAt, dirty: true, archived: true, savedAt: new Date().toISOString() };
+      try { localStorage.setItem(archiveKey, JSON.stringify(archive)); }
+      catch { message.textContent = '瀏覽器空間不足，請先匯出加密草稿。已保留畫面上的資料。'; return; }
+      cloudDraftKey = '';
+      state = normalizePortfolio(row?.data);
+      lastCloudUpdatedAt = version;
+      cloudConflict = null;
+      cloudDirty = false;
+      cloudSaveFailed = false;
+      persistLocalOnly();
+      $('syncConflictDialog').close();
+      render();
+      renderSyncStatus();
+      if (!$('overview').hidden) refreshOverviewData();
+      showToast('已載入雲端帳本。本機草稿可隨時查看。');
+    } catch {
+      if (cloudUser?.id === id && sessionId === cloudSession) message.textContent = '暫時無法讀取雲端帳本。已保留本機修改。';
+    } finally {
+      button.disabled = false;
+    }
   }
   function startAppServices() {
     if (servicesStarted) return;
@@ -117,6 +303,7 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     supabaseClient.auth.onAuthStateChange((event, session) => {
       if (event === 'SIGNED_OUT') {
         const wasSignedIn = Boolean(cloudUser || activatingUserId);
+        cloudSession += 1;
         cloudSyncEnabled = false; cloudReady = false; cloudUser = null; activatingUserId = '';
         clearTimeout(cloudSyncTimer); cloudSyncTimer = null;
         accountAuth.setProfile(null);
@@ -149,73 +336,120 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     if (!session?.user || activatingUserId === session.user.id || (cloudReady && cloudUser?.id === session.user.id)) return;
     if (cloudUser && cloudUser.id !== session.user.id) { showAccountGate(); location.reload(); return; }
     const user = session.user;
+    const sessionId = ++cloudSession;
     activatingUserId = user.id; cloudUser = user; showAccountGate('正在載入此帳號的持倉…');
     try {
-      const { data: row, error } = await supabaseClient.from('portfolio_data').select('data,updated_at').eq('user_id', user.id).maybeSingle();
-      if (cloudUser?.id !== user.id) return;
-      if (error) throw error;
-      let local;
-      try { local = JSON.parse(localStorage.getItem(accountStorageKey(user.id)) || 'null'); } catch { /* A damaged browser cache may be ignored. */ }
+      const row = await readPortfolioRow(supabaseClient, user.id);
+      if (cloudUser?.id !== user.id || sessionId !== cloudSession) return;
+      cloudDraftKey = ''; restoredDraft = null;
+      const local = readAccountDraft(user.id);
       const remote = normalizePortfolio(row?.data);
       const localData = local?.data ? normalizePortfolio(local.data) : null;
-      lastCloudUpdatedAt = row?.updated_at || '';
       const hasPendingChanges = localData && local.dirty === true && stableSerialize(localData) !== stableSerialize(remote);
-      let useLocal = Boolean(hasPendingChanges);
-      if (useLocal && row && local.updatedAt !== lastCloudUpdatedAt) {
-        useLocal = confirm('這個帳號的本機與雲端都有較新的編輯。按「確定」同步本機版本，按「取消」載入雲端版本。');
-      }
-      state = useLocal ? localData : remote;
-      cloudRevision = 0; cloudDirty = useLocal;
+      lastCloudUpdatedAt = (hasPendingChanges ? local.updatedAt : row?.updated_at) || '';
+      cloudConflict = hasPendingChanges && lastCloudUpdatedAt !== (row?.updated_at || '') ? { row } : null;
+      cloudSaveFailed = false;
+      state = hasPendingChanges ? localData : remote;
+      cloudRevision = 0; cloudDirty = Boolean(hasPendingChanges);
       cloudReady = true; cloudSyncEnabled = true; activatingUserId = '';
       persistLocalOnly(); render(); showSyncedApp(); startAppServices();
       if (cloudDirty) queueCloudSave();
     } catch (error) {
-      if (cloudUser?.id !== user.id) return;
-      activatingUserId = ''; cloudReady = false; cloudSyncEnabled = false;
-      showAccountGate(`雲端資料庫尚未設定完成：${error.message}。請先完成資料表與存取政策設定。`);
+      if (cloudUser?.id !== user.id || sessionId !== cloudSession) return;
+      const local = readAccountDraft(user.id);
+      activatingUserId = '';
+      if (local?.data) {
+        state = normalizePortfolio(local.data);
+        lastCloudUpdatedAt = local.updatedAt || '';
+        cloudConflict = null;
+        cloudRevision = 0;
+        cloudDirty = Boolean(local.dirty);
+        cloudSaveFailed = true;
+        cloudReady = true;
+        cloudSyncEnabled = true;
+        render();
+        showSyncedApp();
+        startAppServices();
+        showToast('雲端暫時無法讀取，已載入此裝置留存的帳本。');
+        if (cloudDirty) queueCloudSave(5000);
+      } else {
+        cloudReady = false;
+        cloudSyncEnabled = false;
+        showAccountGate(`無法讀取雲端帳本：${error.message}。請確認連線與資料庫設定。`);
+      }
     }
   }
   function queueCloudSave(delay = 700) {
     clearTimeout(cloudSyncTimer);
-    const userId = cloudUser?.id;
+    const userId = cloudUser?.id, sessionId = cloudSession;
+    if (!userId || !cloudDirty || cloudConflict) return;
     cloudSyncTimer = setTimeout(async () => {
       cloudSyncTimer = null;
-      if (!userId || cloudUser?.id !== userId || !cloudDirty) return;
+      if (cloudUser?.id !== userId || sessionId !== cloudSession || !cloudDirty || cloudConflict) return;
       const saved = await saveCloudData();
-      if (cloudUser?.id === userId && cloudDirty) queueCloudSave(saved ? 700 : 5000);
+      if (cloudUser?.id === userId && sessionId === cloudSession && cloudDirty && !cloudConflict) queueCloudSave(saved ? 700 : 5000);
     }, delay);
   }
   async function saveCloudData() {
     if (!supabaseClient || !cloudUser || !cloudReady || !cloudDirty) return true;
+    if (cloudConflict) return false;
     if (cloudWrite) return cloudWrite;
-    const id = cloudUser.id, revision = cloudRevision, snapshot = structuredClone(state);
-    cloudWrite = (async () => {
+    const id = cloudUser.id, sessionId = cloudSession, revision = cloudRevision;
+    const snapshot = structuredClone(state), base = lastCloudUpdatedAt;
+    const stillActive = () => cloudUser?.id === id && sessionId === cloudSession;
+    const writing = (async () => {
       try {
-        const { data, error } = await supabaseClient.from('portfolio_data').upsert({ user_id: id, data: snapshot }, { onConflict: 'user_id' }).select('updated_at').single();
-        if (cloudUser?.id !== id) return true;
-        if (error) throw error;
-        lastCloudUpdatedAt = data.updated_at || new Date().toISOString();
+        const result = await writePortfolioRow(supabaseClient, id, snapshot, base);
+        if (!stillActive()) return false;
+        if (result.status === 'conflict') {
+          const row = result.row;
+          const alreadySaved = row?.updated_at && row.updated_at !== base
+            && stableSerialize(normalizePortfolio(row.data)) === stableSerialize(snapshot);
+          if (!alreadySaved) {
+            cloudConflict = { row };
+            persistLocalOnly();
+            renderSyncStatus();
+            if ($('syncConflictDialog').open) renderSyncConflict();
+            showToast('雲端帳本有新版本。請查看同步差異。');
+            return false;
+          }
+        }
+        lastCloudUpdatedAt = result.status === 'saved' ? result.version : result.row.updated_at;
         cloudDirty = cloudRevision !== revision;
+        cloudSaveFailed = false;
         persistLocalOnly();
-        $('syncBadge').innerHTML = cloudDirty ? '<i></i>正在同步' : '<i></i>雲端同步已開啟';
-        $('syncBadge').title = '最近同步 ' + new Date(lastCloudUpdatedAt).toLocaleString('zh-TW');
+        renderSyncStatus();
         return true;
       } catch {
-        if (cloudUser?.id === id) $('syncBadge').innerHTML = '<i></i>暫未同步，已存此裝置';
+        if (stillActive()) {
+          cloudSaveFailed = true;
+          renderSyncStatus();
+        }
         return false;
       }
-    })().finally(() => { cloudWrite = null; });
-    return cloudWrite;
+    })().finally(() => { if (cloudWrite === writing) cloudWrite = null; });
+    cloudWrite = writing;
+    return writing;
   }
   async function pullCloudData() {
     if (!cloudSyncEnabled || !cloudReady || !cloudUser || cloudDirty || cloudWrite || document.querySelector('dialog[open]')) return;
-    const id = cloudUser.id, revision = cloudRevision;
-    const { data, error } = await supabaseClient.from('portfolio_data').select('data,updated_at').eq('user_id', id).maybeSingle();
-    if (cloudUser?.id !== id || revision !== cloudRevision || cloudDirty || document.querySelector('dialog[open]')) return;
-    if (error) { $('syncBadge').innerHTML = '<i></i>同步檢查失敗'; return; }
-    if (data?.data && data.updated_at > lastCloudUpdatedAt) {
-      state = normalizePortfolio(data.data); lastCloudUpdatedAt = data.updated_at; persistLocalOnly(); render();
-      if (!$('overview').hidden) refreshOverviewData();
+    const id = cloudUser.id, sessionId = cloudSession, revision = cloudRevision, version = lastCloudUpdatedAt;
+    const stillActive = () => cloudUser?.id === id && sessionId === cloudSession && revision === cloudRevision
+      && lastCloudUpdatedAt === version && !cloudDirty && !cloudWrite && !document.querySelector('dialog[open]');
+    try {
+      const row = await readPortfolioRow(supabaseClient, id);
+      if (!stillActive()) return;
+      if (row?.updated_at && row.updated_at !== version) {
+        state = normalizePortfolio(row.data); lastCloudUpdatedAt = row.updated_at; persistLocalOnly(); render();
+        if (!$('overview').hidden) refreshOverviewData();
+      }
+      cloudSaveFailed = false;
+      renderSyncStatus();
+    } catch {
+      if (stillActive()) {
+        cloudSaveFailed = true;
+        renderSyncStatus();
+      }
     }
   }
   function refreshVisibleData() {
@@ -227,6 +461,13 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshVisibleData(); });
   window.addEventListener('focus', refreshVisibleData);
+  window.addEventListener('online', () => { if (cloudDirty) queueCloudSave(0); });
+  window.addEventListener('storage', (event) => {
+    if (cloudReady && cloudUser && event.key?.startsWith(draftPrefix(cloudUser.id))) {
+      renderSyncStatus();
+      if ($('syncConflictDialog').open) renderSyncConflict();
+    }
+  });
   setInterval(pullCloudData, 45000);
   const num = (value) => Number.isFinite(Number(value)) ? Number(value) : 0;
   const isoToday = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
@@ -263,7 +504,7 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
       return ['http:', 'https:'].includes(url.protocol) ? url.href : '';
     } catch { return ''; }
   }
-  const stockCode = (name) => String(name).match(/\b\d{4,6}\b/)?.[0] || '';
+  const stockCode = dividendSymbol;
   const livePrice = (item) => holdingQuote(item)?.price ?? num(item.price);
   const holdingScenarioButton = (item, compact = false) => `<button type="button" class="secondary-button holding-scenario-button" data-simulate-holding="${esc(item.id)}" aria-label="試算 ${esc(item.name)} 持倉">${compact ? '試算' : '試算這筆持倉'}</button>`;
   function showToast(message) { const toast = $('toast'); toast.textContent = message; toast.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2500); }
@@ -484,7 +725,7 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     return quote.change != null && price - change > 0 && Number.isFinite(change) ? change / (price - change) * 100 : null;
   }
   function renderStockQuote(quote) {
-    const code = String(quote.code), change = Number(quote.change), changePct = quoteChangePct(quote), watched = state.watchlist.includes(code);
+    const code = String(quote.code), change = quote.change == null ? NaN : Number(quote.change), changePct = quoteChangePct(quote), watched = state.watchlist.includes(code);
     const newsUrl = `https://news.google.com/search?q=${encodeURIComponent(`"${code}" "${quote.name}"`)}&hl=zh-TW&gl=TW`;
     return `<article class="stock-quote-card"><div class="stock-quote-title"><b>${esc(code)} ${esc(quote.name)}</b><small>${esc(quote.market || '台股')} · ${esc(quote.date || '最近交易日')}${quote.turnover != null ? ` · 成交值 ${money(quote.turnover)}` : ''}</small></div><div class="stock-quote-value">${money(quote.price)}<small class="${change < 0 ? 'negative' : 'positive'}">${Number.isFinite(change) ? `${change > 0 ? '+' : ''}${change.toFixed(2)}${changePct == null ? '' : `（${pct(changePct)}）`}` : '漲跌資料暫缺'}</small></div><div class="stock-quote-actions"><button type="button" class="secondary-button" data-fundamentals="${esc(code)}">載入基本面</button><button type="button" class="secondary-button" data-stock-analyze="${esc(code)}">技術分析</button><button type="button" class="${watched ? 'secondary-button' : 'primary-button'}" data-watch-add="${esc(code)}" ${watched ? 'disabled' : ''}>${watched ? '已加入自選' : '＋ 加入自選'}</button><a class="candidate-links" href="${esc(newsUrl)}" target="_blank" rel="noopener noreferrer">相關新聞 ↗</a></div><div class="stock-fundamentals" data-fundamentals-panel="${esc(code)}" hidden></div></article>`;
   }
@@ -526,10 +767,10 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     }
     if (!visibleCodes.length) { $('stockWatchlist').innerHTML = '<div class="stock-watch-empty">這個分組目前沒有股票。</div>'; return; }
     $('stockWatchlist').innerHTML = visibleCodes.map((code) => {
-      const quote = quoteMap.get(String(code)), change = quote ? Number(quote.change) : NaN, changePct = quote ? quoteChangePct(quote) : null;
+      const quote = quoteMap.get(String(code)), change = quote?.change == null ? NaN : Number(quote.change), changePct = quote ? quoteChangePct(quote) : null;
       const name = quote?.name || '行情更新後顯示名稱', date = quote?.date || '尚無最新行情';
       const group = state.watchlistGroups[code] || '觀察中';
-      return `<article class="stock-watch-row"><div class="stock-watch-main"><b>${esc(code)} ${esc(name)}</b><small>${esc(quote?.market || '台股')} · ${esc(date)}${quote?.turnover != null ? ` · 成交值 ${money(quote.turnover)}` : ''}</small></div><div class="stock-watch-price">${quote ? money(quote.price) : '—'}<small class="${change < 0 ? 'negative' : 'positive'}">${quote && Number.isFinite(change) ? `${change > 0 ? '+' : ''}${change.toFixed(2)}${changePct == null ? '' : `（${pct(changePct)}）`}` : '尚無行情'}</small></div><label class="watch-group-picker"><span class="sr-only">${esc(code)} 分組</span><select data-watch-group="${esc(code)}" aria-label="${esc(code)} 分組"><option${group === '觀察中' ? ' selected' : ''}>觀察中</option><option${group === '準備買進' ? ' selected' : ''}>準備買進</option><option${group === '長期追蹤' ? ' selected' : ''}>長期追蹤</option></select></label><div class="stock-watch-actions"><button class="secondary-button" type="button" data-stock-analyze="${esc(code)}">技術分析</button><button class="secondary-button" type="button" data-watch-remove="${esc(code)}">移除</button></div></article>`;
+      return `<article class="stock-watch-row"><div class="stock-watch-main"><b>${esc(code)} ${esc(name)}</b><small>${esc(quote?.market || '台股')} · ${esc(date)}${quote?.turnover != null ? ` · 成交值 ${money(quote.turnover)}` : ''}</small></div><div class="stock-watch-price">${quote ? money(quote.price) : '—'}<small class="${change < 0 ? 'negative' : 'positive'}">${quote && Number.isFinite(change) ? `${change > 0 ? '+' : ''}${change.toFixed(2)}${changePct == null ? '' : `（${pct(changePct)}）`}` : quote ? '漲跌資料暫缺' : '尚無行情'}</small></div><label class="watch-group-picker"><span class="sr-only">${esc(code)} 分組</span><select data-watch-group="${esc(code)}" aria-label="${esc(code)} 分組"><option${group === '觀察中' ? ' selected' : ''}>觀察中</option><option${group === '準備買進' ? ' selected' : ''}>準備買進</option><option${group === '長期追蹤' ? ' selected' : ''}>長期追蹤</option></select></label><div class="stock-watch-actions"><button class="secondary-button" type="button" data-stock-analyze="${esc(code)}">技術分析</button><button class="secondary-button" type="button" data-watch-remove="${esc(code)}">移除</button></div></article>`;
     }).join('');
   }
   function lookupQuotes(query) {
@@ -673,6 +914,9 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
       const min = Math.min(...closes), max = Math.max(...closes), span = max - min || 1;
       const points = data.candles.map((row, index) => `${(index / Math.max(1, data.candles.length - 1) * 360).toFixed(1)},${(70 - (Number(row.close) - min) / span * 60).toFixed(1)}`).join(' ');
       const first = data.candles[0], last = data.candles.at(-1), changeClass = data.change < 0 ? 'negative' : 'positive';
+      const changeText = data.change == null || data.changePercent == null
+        ? '漲跌資料暫缺'
+        : `${data.change > 0 ? '+' : ''}${formatter.format(data.change)}（${data.changePercent > 0 ? '+' : ''}${data.changePercent.toFixed(2)}%）`;
       $('stockLookupResult').innerHTML = `<article class="global-market-quote">
         <header>
           <div><b>${esc(data.symbol)} · ${esc(data.name)}</b><small>${esc(data.countryLabel)} · ${esc(data.exchange)} · ${esc(data.currency)}</small></div>
@@ -681,7 +925,7 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
             <button type="button" class="primary-button" data-add-international-holding="quote">＋ 加入持股</button>
           </div>
         </header>
-        <div class="global-market-price"><strong>${formatter.format(data.price)}</strong><span class="${changeClass}">${data.change > 0 ? '+' : ''}${formatter.format(data.change)}（${data.changePercent > 0 ? '+' : ''}${data.changePercent.toFixed(2)}%）</span></div>
+        <div class="global-market-price"><strong>${formatter.format(data.price)}</strong><span class="${changeClass}">${changeText}</span></div>
         ${points ? `<div class="global-market-chart"><svg viewBox="0 0 360 76" role="img" aria-label="${esc(data.symbol)} 近期日收盤價走勢"><polyline points="${points}" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg><small>日收盤區間 ${formatter.format(min)}–${formatter.format(max)} · ${esc(first?.date || '')} 至 ${esc(last?.date || '')} · ${data.candles.length} 個交易日</small></div>` : '<div class="feature-empty">目前沒有可用的歷史日線。</div>'}
         <small class="global-market-source">資料來源：${esc(data.source)} · 行情時間 ${esc(data.datetime || data.updatedAt.slice(0, 10))}。${esc(data.priceNote)}</small>
       </article>`;
@@ -724,14 +968,19 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     }
     const cards = [];
     holdings.forEach((item) => {
-      const code = stockCode(item.name), quote = quoteMap.get(code), value = livePrice(item) * num(item.shares);
+      const code = stockCode(item.name), quote = quoteMap.get(code);
+      if (!quote) {
+        cards.push(`<article class="insight-item"><span class="insight-mark">i</span><div><b>${esc(item.name)}：行情待更新</b><p>尚未比對到這檔股票的交易所收盤價，暫不依備用價判斷損益提醒。</p></div></article>`);
+        return;
+      }
+      const value = quote.price * num(item.shares);
       const cost = num(item.cost) * num(item.shares), rate = cost ? ((value - cost) / cost) * 100 : 0;
       const dailyMove = quote ? quoteChangePct(quote) : null;
       if (dailyMove != null && Math.abs(dailyMove) >= 5) cards.push(`<article class="insight-item"><span class="insight-mark warn">↕</span><div><b>${esc(item.name)}：最近交易日波動較大</b><p>官方行情顯示漲跌 ${pct(dailyMove)}。可核對公告、新聞與事件日期。</p></div></article>`);
       if (rate <= -10) cards.push(`<article class="insight-item"><span class="insight-mark down">↓</span><div><b>${esc(item.name)}：重新檢查原始投資假設</b><p>目前未實現損益約 ${pct(rate)}。回顧持有期限、資金需求與原先研究紀錄；成本價本身不代表合理價值。</p></div></article>`);
       else if (rate >= 20) cards.push(`<article class="insight-item"><span class="insight-mark up">↑</span><div><b>${esc(item.name)}：檢視獲利後的配置</b><p>目前未實現損益約 ${pct(rate)}。可檢視部位是否超出原定配置，並把費用與稅務納入考量。</p></div></article>`);
     });
-    if (!quoteMap.size) cards.unshift('<article class="insight-item"><span class="insight-mark">i</span><div><b>行情尚未更新</b><p>目前以備用價格估算。先更新行情，提醒才會包含官方最近交易日變動。</p></div></article>');
+    if (!quoteMap.size) cards.unshift('<article class="insight-item"><span class="insight-mark">i</span><div><b>行情尚未更新</b><p>先更新行情，再查看依交易所收盤價計算的提醒。</p></div></article>');
     if (!cards.length) cards.push('<article class="insight-item"><span class="insight-mark">✓</span><div><b>目前沒有觸發預設提醒</b><p>這不代表風險不存在；仍需依投資期限、財務目標與可承受損失自行評估。</p></div></article>');
     $('insightContent').innerHTML = cards.join('');
   }
@@ -1295,7 +1544,27 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     if (edit) { const item = state.holdings.find((row) => row.id === edit.dataset.edit); if (item) openHolding(item); }
     if (remove) { const item = state.holdings.find((row) => row.id === remove.dataset.delete); if (item && confirm(`確定刪除「${item.name}」？`)) { state.holdings = state.holdings.filter((row) => row.id !== item.id); persist(); render(); showToast('持股已刪除。'); } }
   });
-  $('exportBtn').addEventListener('click', () => { $('backupForm').reset(); $('backupDialog').showModal(); });
+  function openBackupDialog(portfolio = state) {
+    backupSnapshot = structuredClone(portfolio);
+    $('backupForm').reset();
+    $('backupDialog').showModal();
+  }
+  $('exportBtn').addEventListener('click', () => openBackupDialog());
+  $('backupDialog').addEventListener('close', () => { backupSnapshot = null; });
+  $('syncConflictButton').addEventListener('click', () => {
+    $('syncSavedDrafts').value = 'active';
+    renderSyncConflict();
+    $('syncConflictDialog').showModal();
+  });
+  $('syncSavedDrafts').addEventListener('change', renderSyncConflict);
+  $('syncUseCloud').addEventListener('click', useCloudVersion);
+  $('syncExportDraft').addEventListener('click', () => {
+    if (!cloudUser) return;
+    const selected = $('syncSavedDrafts').value;
+    const portfolio = selected === 'active' && cloudConflict
+      ? state : savedAccountDrafts(cloudUser.id).find((draft) => draft.key === selected)?.data;
+    if (portfolio) openBackupDialog(normalizePortfolio(portfolio));
+  });
   $('importBtn').addEventListener('click', () => $('importFile').click());
   let pendingEncryptedBackup = null;
   $('importFile').addEventListener('change', async (event) => {
@@ -1337,8 +1606,13 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
         !taiwanHoldings.some((item) => item.name.toLowerCase() === stock.toLowerCase())) {
       return '交易與股利紀錄適用台股。海外持股可在「我的持股」編輯。';
     }
-    let holding = taiwanHoldings.find((item) => code && stockCode(item.name) === code);
-    if (!holding) holding = taiwanHoldings.find((item) => item.name.toLowerCase() === stock.toLowerCase());
+    const matchingHoldings = taiwanHoldings.filter((item) => code
+      ? stockCode(item.name) === code
+      : item.name.toLowerCase() === stock.toLowerCase());
+    if (type !== 'dividend' && matchingHoldings.length > 1) {
+      return '此股票有多筆持倉，無法確定交易應套用哪筆成本。請先核對並整理持倉，再新增成交紀錄。';
+    }
+    let holding = matchingHoldings[0];
     let realizedPnl = 0;
     if (type === 'buy') {
       if (!holding) { holding = { id: crypto.randomUUID(), name: stock, shares: 0, cost: 0, price, targetWeight: 0, updated: isoToday() }; portfolio.holdings.push(holding); }
@@ -1366,7 +1640,25 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
   $('addJournal').addEventListener('click', () => { $('journalForm').reset(); $('journalDialog').showModal(); });
   $('journalForm').addEventListener('submit', (event) => { event.preventDefault(); state.journal.unshift({ id: crypto.randomUUID(), title: $('journalTitle').value.trim(), stock: $('journalStock').value.trim(), thesis: $('journalThesis').value.trim(), risk: $('journalRisk').value.trim(), reviewDate: $('journalReviewDate').value, createdAt: isoToday(), done: false }); persist(); renderJournal(); $('journalDialog').close(); showToast('投資日誌已儲存於此裝置。'); });
   $('journalContent').addEventListener('click', (event) => { const done = event.target.closest('[data-complete-journal]'), remove = event.target.closest('[data-delete-journal]'); if (done) { const row = state.journal.find((item) => item.id === done.dataset.completeJournal); if (row) row.done = !row.done; persist(); renderJournal(); } if (remove) { state.journal = state.journal.filter((item) => item.id !== remove.dataset.deleteJournal); persist(); renderJournal(); } });
-  $('backupForm').addEventListener('submit', async (event) => { event.preventDefault(); const password = $('backupPassword').value; if (password !== $('backupPasswordConfirm').value) return showToast('兩次輸入的密碼不一致。'); try { const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12)), key = await backupKey(password, salt); const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify({ ...state, exportedAt: new Date().toISOString(), schema: 2 }))); const file = { format: 'canggu-encrypted-backup', version: 1, algorithm: 'AES-GCM', kdf: { name: 'PBKDF2', hash: 'SHA-256', iterations: 310000 }, salt: toBase64(salt), iv: toBase64(iv), data: toBase64(new Uint8Array(data)) }; downloadJson(file, `端股加密備份-${isoToday()}.json`); $('backupDialog').close(); $('backupForm').reset(); showToast('加密備份已下載；請妥善保存密碼與檔案。'); } catch { showToast('加密失敗，請使用本機網頁重新操作。'); } });
+  $('backupForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const password = $('backupPassword').value;
+    if (password !== $('backupPasswordConfirm').value) return showToast('兩次輸入的密碼不一致。');
+    const snapshot = backupSnapshot;
+    if (!snapshot) return;
+    try {
+      const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+      const key = await backupKey(password, salt);
+      const plaintext = new TextEncoder().encode(JSON.stringify({ ...snapshot, exportedAt: new Date().toISOString(), schema: 2 }));
+      const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext);
+      if (backupSnapshot !== snapshot || !$('backupDialog').open) return;
+      const file = { format: 'canggu-encrypted-backup', version: 1, algorithm: 'AES-GCM', kdf: { name: 'PBKDF2', hash: 'SHA-256', iterations: 310000 }, salt: toBase64(salt), iv: toBase64(iv), data: toBase64(new Uint8Array(data)) };
+      downloadJson(file, `端股加密備份-${isoToday()}.json`);
+      $('backupDialog').close();
+      $('backupForm').reset();
+      showToast('加密備份已下載，請妥善保存密碼與檔案。');
+    } catch { showToast('加密失敗，請使用本機網頁重新操作。'); }
+  });
   $('importPasswordForm').addEventListener('submit', async (event) => { event.preventDefault(); try { const file = pendingEncryptedBackup, key = await backupKey($('importPassword').value, fromBase64(file.salt)); const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(file.iv) }, key, fromBase64(file.data)); const data = JSON.parse(new TextDecoder().decode(plain)); if (applyBackup(data)) { $('importPasswordDialog').close(); $('importPasswordForm').reset(); pendingEncryptedBackup = null; } } catch { showToast('密碼錯誤或備份檔已損毀，請再試一次。'); } });
   let fugleConfigured = false, trendData = null, heldStockData = null, heldStockRequest = 0;
   async function fugleFetch(url) {
@@ -1443,7 +1735,7 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
     const name = useFugle ? 'Fugle 行情服務' : useOllama ? 'Ollama' : 'Gemini';
     $('assistantDisclosure').textContent = useFugle
       ? '摘要由程式根據行情和歷史日 K 計算。查詢會將股票代號送到行情服務。'
-      : `送出後，${name} 會收到主題、本次問題和此模型最近 4 組問答。填入代號時，也會附上行情與技術指標。程式不會自動附上持倉資料。對話留在目前頁面。`;
+      : `送出後，${name} 會收到主題、本次問題和此模型最近最多 4 組問答。內容較長時會略去較早的問答。填入代號時，也會附上行情與技術指標。程式不會自動附上持倉資料。對話留在目前頁面。`;
     $('assistantConsentLabel').textContent = useFugle
       ? '同意以此代號查詢行情'
       : `同意把上述資料送給 ${name}`;
@@ -1519,7 +1811,8 @@ import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracke
       const { data } = await supabaseClient?.auth.getSession() || {};
       const headers = { 'Content-Type': 'application/json' };
       if (data?.session?.access_token) headers.Authorization = `Bearer ${data.session.access_token}`;
-      const response = await fetch('/api/assistant', { method: 'POST', headers, cache: 'no-store', body: JSON.stringify({ topic, provider, symbol, aiConsent: true, messages: provider === 'fugle' ? [] : [...earlier, userMessage] }) });
+      const request = fitAssistantMessages({ topic, provider, symbol, aiConsent: true, messages: provider === 'fugle' ? [] : [...earlier, userMessage] });
+      const response = await fetch('/api/assistant', { method: 'POST', headers, cache: 'no-store', body: JSON.stringify(request) });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || '助理暫時無法回答，請稍後再試。');
       if (typeof result.answer !== 'string' || !result.answer.trim()) throw new Error('服務沒有回傳可顯示的結果。');

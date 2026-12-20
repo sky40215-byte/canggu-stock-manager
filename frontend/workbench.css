@@ -28,6 +28,33 @@ body[data-eye-comfort="true"] .app-shell {
 }
 
 .app-shell [hidden], .desk-holding-dialog [hidden] { display: none !important; }
+
+#syncConflictButton {
+  border-color: #d89171;
+  color: #8c3d2f;
+  white-space: nowrap;
+}
+#syncConflictDialog.modal {
+  width: min(92vw, 760px);
+  max-height: min(85vh, 900px);
+  overflow-y: auto;
+}
+#syncConflictDialog h3 { margin: 20px 0 8px; font-size: 14px; }
+#syncConflictDialog p, #syncConflictDialog li { line-height: 1.6; overflow-wrap: anywhere; }
+#syncConflictDialog ul { margin: 8px 0; padding-left: 22px; }
+#syncConflictDialog #syncConflictLocal,
+#syncConflictDialog #syncConflictRemote {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f8faf8;
+}
+#syncConflictDialog .sync-conflict-actions { flex-wrap: wrap; }
+#syncConflictDialog [hidden] { display: none !important; }
+@media (max-width: 700px) {
+  #syncConflictButton { font-size: 11px; padding: 8px; }
+  #syncConflictDialog.modal { width: calc(100vw - 20px); max-height: calc(100vh - 24px); }
+}
 .app-shell .main-content { max-width: none; margin-left: var(--desk-sidebar); padding: 0 clamp(20px, 2.6vw, 44px) 32px; }
 .app-shell .main-content > :is(.topbar, section) { width: 100%; max-width: 1740px; margin-inline: auto; }
 .app-shell .sidebar {

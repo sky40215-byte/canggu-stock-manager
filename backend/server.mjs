@@ -84,9 +84,11 @@ function normalize(row, market) {
   const code = String(value(row, market === '上市' ? ['Code', '證券代號', '股票代號'] : ['SecuritiesCompanyCode', 'SecuritiesCode', 'Code', '代號', '股票代號'])).trim();
   const name = String(value(row, market === '上市' ? ['Name', '證券名稱', '股票名稱'] : ['CompanyName', 'Name', '名稱', '股票名稱'])).trim();
   const price = Number(String(value(row, ['ClosingPrice', 'Close', '收盤價', '收盤'])).replace(/,/g, ''));
-  if (!/^\d{4,6}$/.test(code) || !Number.isFinite(price) || price <= 0) return null;
-  const changeRaw = Number(String(value(row, ['Change', '漲跌價差', '漲跌'])).replace(/,/g, ''));
-  const turnover = Number(String(value(row, ['TradeValue', 'TradingValue', 'TradeAmount', '成交金額', '成交值'])).replace(/,/g, ''));
+  if (!/^\d{4,6}[A-Z]?$/.test(code) || !Number.isFinite(price) || price <= 0) return null;
+  const changeText = String(value(row, ['Change', '漲跌價差', '漲跌'])).replace(/,/g, '').trim();
+  const changeRaw = changeText ? Number(changeText) : NaN;
+  const turnoverText = String(value(row, ['TradeValue', 'TradingValue', 'TradeAmount', '成交金額', '成交值'])).replace(/,/g, '').trim();
+  const turnover = turnoverText ? Number(turnoverText) : NaN;
   const date = rocDate(value(row, ['Date', '日期', '交易日期']));
   return { code, name, price, change: Number.isFinite(changeRaw) ? changeRaw : null, turnover: Number.isFinite(turnover) ? turnover : null, date, market, source: market === '上市' ? 'TWSE OpenAPI' : 'TPEx OpenAPI' };
 }
@@ -283,13 +285,14 @@ async function internationalStockQuote(market, symbol, exchange, micCode, includ
     includeHistory ? twelveDataRequest('time_series', { ...marketParams, interval: '1day', outputsize: '45', format: 'JSON' }) : Promise.resolve({ values: [] })
   ]);
   const quote = quoteResult && typeof quoteResult === 'object' ? quoteResult : {};
-  const candles = (Array.isArray(seriesResult.values) ? seriesResult.values : []).map((row) => ({ date: String(row.datetime || '').slice(0, 10), open: Number(row.open), high: Number(row.high), low: Number(row.low), close: Number(row.close), volume: Number(row.volume) || 0 })).filter((row) => row.date && Number.isFinite(row.close)).reverse();
-  const price = Number(quote.close || quote.price || quote.previous_close);
+  const candles = (Array.isArray(seriesResult.values) ? seriesResult.values : []).map((row) => ({ date: String(row.datetime || '').slice(0, 10), open: Number(row.open), high: Number(row.high), low: Number(row.low), close: Number(row.close), volume: Number(row.volume) || 0 })).filter((row) => row.date && Number.isFinite(row.close) && row.close > 0).reverse();
+  const price = Number(quote.close ?? quote.price);
   if (!(price > 0 && Number.isFinite(price))) throw Object.assign(new Error('此股票目前沒有可用報價，請確認市場權限或稍後再試。'), { status: 502 });
+  const optionalNumber = (value) => value == null || value === '' || !Number.isFinite(Number(value)) ? null : Number(value);
   const data = {
     market: selected.key, country: quote.country || selected.country, countryLabel: selected.label, symbol: String(quote.symbol || safeSymbol), name: String(quote.name || safeSymbol), exchange: String(quote.exchange || safeExchange), micCode: safeMicCode, currency: String(quote.currency || selected.currency),
-    price, open: Number(quote.open) || null, high: Number(quote.high) || null, low: Number(quote.low) || null, previousClose: Number(quote.previous_close) || null,
-    change: Number(quote.change) || 0, changePercent: Number(quote.percent_change) || 0, volume: Number(quote.volume) || 0, datetime: String(quote.datetime || ''), timestamp: Number(quote.timestamp) || null,
+    price, open: optionalNumber(quote.open), high: optionalNumber(quote.high), low: optionalNumber(quote.low), previousClose: optionalNumber(quote.previous_close),
+    change: optionalNumber(quote.change), changePercent: optionalNumber(quote.percent_change), volume: optionalNumber(quote.volume), datetime: String(quote.datetime || ''), timestamp: optionalNumber(quote.timestamp),
     candles, source: 'Twelve Data', updatedAt: new Date().toISOString(), priceNote: selected.key === 'us' ? '美國即時性依帳戶資料權限與市場狀態；其他市場依方案可能為延遲或日收盤資料。' : '海外市場報價依帳戶資料權限可能延遲；請核對資料日期與交易所。'
   };
   globalMarketCache.set(cacheKey, { data, expiresAt: Date.now() + 60 * 1000 });

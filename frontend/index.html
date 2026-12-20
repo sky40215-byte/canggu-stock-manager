@@ -13,7 +13,7 @@
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
   <title>端股｜個人股票管理</title>
   <link rel="stylesheet" href="styles.css?v=20261128d">
-  <link rel="stylesheet" href="workbench.css?v=20261128f">
+  <link rel="stylesheet" href="workbench.css?v=20261210a">
 </head>
 <body>
   <div id="appShell" class="app-shell" hidden>
@@ -39,11 +39,12 @@
         <div class="breadcrumb"><span id="breadcrumbGroup">投資組合</span><span aria-hidden="true">/</span><b>投資總覽</b></div>
         <div class="topbar-right">
           <span id="quoteFreshnessBadge" class="quote-freshness-badge" data-state="pending">行情待更新</span>
+          <button type="button" id="syncConflictButton" class="secondary-button" hidden>查看同步差異</button>
           <button type="button" id="openQuickSearch" class="secondary-button quick-search-trigger" aria-keyshortcuts="Control+k Meta+k"><span class="search-icon" aria-hidden="true"></span>快速查找 <kbd>Ctrl K</kbd></button>
           <details class="desk-settings" id="deskSettings">
             <summary>設定</summary>
             <div class="desk-settings-panel">
-              <span id="syncBadge" class="local-badge"><i></i>本機資料</span>
+              <span id="syncBadge" class="local-badge" role="status"><i></i>本機資料</span>
               <button id="reloadPage" type="button">重新整理頁面</button>
               <button id="eyeModeToggle" type="button" aria-pressed="false">護眼模式</button>
               <button id="importBtn" type="button">匯入備份</button>
@@ -284,6 +285,28 @@
 
   <dialog id="importPasswordDialog" class="modal"><form id="importPasswordForm" method="dialog"><div class="modal-heading"><div><h2>輸入備份密碼</h2></div><button type="button" class="close-button" data-close="importPasswordDialog" aria-label="關閉">×</button></div><label>備份密碼<input id="importPassword" required type="password" autocomplete="current-password"></label><div class="modal-actions"><button type="button" class="secondary-button" data-close="importPasswordDialog">取消</button><button type="submit" class="primary-button">解密並還原</button></div></form></dialog>
 
+  <dialog id="syncConflictDialog" class="modal" aria-labelledby="syncConflictTitle">
+    <form method="dialog">
+      <div class="modal-heading">
+        <h2 id="syncConflictTitle">帳本同步</h2>
+        <button type="button" class="close-button" data-close="syncConflictDialog" aria-label="關閉">×</button>
+      </div>
+      <p id="syncConflictMessage" role="status"></p>
+      <div id="syncSavedDraftsField" hidden>
+        <label for="syncSavedDrafts">本機草稿</label>
+        <select id="syncSavedDrafts"></select>
+      </div>
+      <h3>本機草稿</h3>
+      <div id="syncConflictLocal"></div>
+      <h3 id="syncConflictRemoteTitle">雲端帳本</h3>
+      <div id="syncConflictRemote"></div>
+      <div class="modal-actions sync-conflict-actions">
+        <button type="button" class="secondary-button" id="syncExportDraft">加密匯出本機草稿</button>
+        <button type="button" class="primary-button" id="syncUseCloud">保留草稿並載入雲端</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="priceDialog" class="modal"><form id="priceForm" method="dialog"><div class="modal-heading"><div><h2>新增價格觀察</h2></div><button type="button" class="close-button" data-close="priceDialog" aria-label="關閉">×</button></div><label>股票<input id="priceStock" required list="stockOptions" placeholder="輸入或選擇持股"><datalist id="stockOptions"></datalist></label><div class="form-row"><label>觀察日期<input id="priceDate" required type="date"></label><label>收盤／觀察價格<input id="observedPrice" required type="number" min="0" step="any" placeholder="900"></label></div><label>備註（選填）<input id="priceNote" maxlength="120" placeholder="例如：法說會後觀察"></label><div class="modal-actions"><button type="button" class="secondary-button" data-close="priceDialog">取消</button><button type="submit" class="primary-button">新增觀察</button></div></form></dialog>
   <section id="accountGate" class="account-gate" aria-labelledby="accountTitle" hidden>
     <div class="account-card">
@@ -405,6 +428,6 @@
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script type="module" src="app.js?v=20261128e"></script>
+  <script type="module" src="app.js?v=20261210a"></script>
 </body>
 </html>
