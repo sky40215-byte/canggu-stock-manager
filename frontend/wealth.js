@@ -6,7 +6,7 @@ const $=id=>document.getElementById(id);
 const metric=(title,body)=>`<div><small>${title}</small><strong>${body}</strong></div>`;
 const table=(labels,body)=>`<div class="personal-scroll"><table class="personal-table"><thead><tr>${labels.map(x=>'<th>'+x+'</th>').join('')}</tr></thead><tbody>${body.map(row=>'<tr>'+row.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')}</tbody></table></div>`;
 
-export function mountWealth({state,quote,rates,client,user,save,esc,showToast,getJson,refresh}) {
+export function mountWealth({state,quote,rates,client,user,save,esc,showToast,getJson,refresh,renderAlerts}) {
   let history=[], notices=[], cloudMessage='', lastRead=0, active=false, reading=false;
   const today=()=>wealthSnapshot(state(),taipeiDay(),quote,rates());
   $('wealth').innerHTML=`<div class="section-heading"><h2>資產與現金</h2><button class="secondary-button" id="wealthRefresh">更新資料</button></div>
@@ -78,7 +78,9 @@ export function mountWealth({state,quote,rates,client,user,save,esc,showToast,ge
     series.push(now);
     const returns=investmentReturns(series.filter(p=>c && p.day>=c.opened),c?.entries||[]);
     const current=now.issues.length?'缺少 '+now.issues.join('、')+' 的有效行情或匯率，暫停合計。':'';
-    $('wealthSource').textContent=day+' · 全市場 / 新台幣　'+current+cloudMessage;
+    const dates=[...new Set(now.lines.map(p=>p.date))].sort();
+    const quoteDays=dates.length?'　報價日 '+dates[0]+(dates.length>1?' 至 '+dates.at(-1):'')+'。':'';
+    $('wealthSource').textContent=day+' · 全市場 / 新台幣'+quoteDays+'　'+current+cloudMessage;
     $('dailyEnabled').checked=!!client() && state().dailyEnabled;$('dailyEnabled').disabled=!client();
     $('wealthSummary').innerHTML=metric(term,money(now.nav))+metric(base?'較 '+base+' 損益':'損益待累積',diff)+metric('現金淨額',c?money(now.cash):'尚未啟用');
     $('wealthReturns').innerHTML=metric('期間損益',money(returns.net))+metric('時間加權 TWR',pct(returns.twr))+metric('年化 XIRR',pct(returns.xirr));
@@ -112,11 +114,22 @@ export function mountWealth({state,quote,rates,client,user,save,esc,showToast,ge
       if(client() && user()){
         const id=user();
         const res=await Promise.all([client().from('portfolio_daily').select('snapshot').eq('user_id',id).order('day',{ascending:false}).limit(1000),
-          client().from('portfolio_notices').select('day,note').eq('user_id',id).order('day',{ascending:false}).limit(60)]);
+          client().from('portfolio_notices').select('day,note,event_key').eq('user_id',id).order('day',{ascending:false}).limit(60)]);
         if(user()!==id)return;
         if(res.some(x=>x.error))throw Error();
         history=res[0].data.map(r=>r.snapshot).reverse(); notices=res[1].data;
         cloudMessage=state().dailyEnabled?'每天 16:30、22:30 更新帳本快照。':'雲端排程已暫停。';
+        if(history.length)cloudMessage+=' 最近完整快照 '+history.at(-1).day+'。';
+        if(history.length===1000)cloudMessage+=' 最多顯示最近 1,000 筆。';
+        const triggers=new Map(notices.map(n=>[n.event_key,n]));
+        let updated=false;
+        for(const a of state().alerts){
+          const n=triggers.get('price:'+a.id);
+          if(a.active && n && n.day>=a.createdAt){
+            a.active=false;a.triggeredAt=n.day;a.triggeredNote=n.note;updated=true;
+          }
+        }
+        if(updated){save();renderAlerts()}
       }else if(!client()){
         history=JSON.parse(localStorage.getItem(cacheKey)||'[]');cloudMessage='本機模式只在網頁開啟時記錄。';
       }
