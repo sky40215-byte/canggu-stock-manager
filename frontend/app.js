@@ -1,8 +1,12 @@
+import { mountWealth } from './wealth.js?v=20261221a';
+import { mountNotifications } from './notifications.js?v=20261221a';
+import { createDecision, mountDecisionReview } from './decision-review.js?v=20261221a';
+import { mountEtfExposure } from './etf-exposure.js?v=20261221a';
 import { amountInTwd, calculateTopup, marketTotals, marketTotalsInTwd, topupApiResult } from './portfolio-math.js?v=20261128e';
 import { formatScenarioMoney, mountScenarioComparison } from './scenario-compare.js?v=20261126k';
 import { mountQuickSearch } from './quick-search.js?v=20261125d';
 import { mountPortfolioStress } from './portfolio-stress.js?v=20261126k';
-import { mountHoldingImport } from './holding-import-dialog.js?v=20261126h';
+import { mountHoldingImport } from './holding-import-dialog.js?v=20261221a';
 import { getAccountCallback, mountAccountAuth } from './account-auth.js?v=20261128b';
 import { mountMarketPerformance } from './market-performance.js?v=20261128c';
 import { dividendDate, dividendStockMatches, dividendSymbol, mountDividendTracker, recordedDividend } from './cash-dividends.js?v=20261128d';
@@ -13,7 +17,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
   'use strict';
   const STORAGE_KEY = 'canggu.v1.portfolio';
   const $ = (id) => document.getElementById(id);
-  const initialState = { holdings: [], observations: [], transactions: [], alerts: [], journal: [], watchlist: [], watchlistGroups: {}, events: [], settings: { eyeComfort: false, topupReviewReminders: [] } };
+  const initialState = { brokerChecks:{}, etfWeights:{}, cashAccount:null, dailyEnabled:true, holdings: [], observations: [], transactions: [], alerts: [], journal: [], watchlist: [], watchlistGroups: {}, events: [], settings: { eyeComfort: false, topupReviewReminders: [] } };
   let state = structuredClone(initialState);
   let quoteMap = new Map();
   let internationalQuoteMap = new Map();
@@ -137,7 +141,11 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
   }
   function normalizePortfolio(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return structuredClone(initialState);
-    return { ...Object.fromEntries(['holdings','observations','transactions','alerts','journal','watchlist','events'].map((key) => [key, Array.isArray(value[key]) ? value[key] : []])), watchlistGroups: value.watchlistGroups && typeof value.watchlistGroups === 'object' && !Array.isArray(value.watchlistGroups) ? value.watchlistGroups : {}, settings: value.settings && typeof value.settings === 'object' ? { ...initialState.settings, ...value.settings, topupReviewReminders: Array.isArray(value.settings.topupReviewReminders) ? value.settings.topupReviewReminders : [] } : { ...initialState.settings } };
+    const record = v => v && typeof v==='object' && !Array.isArray(v) ? v : {};
+    const cash = record(value.cashAccount);
+    return { brokerChecks:record(value.brokerChecks), etfWeights:record(value.etfWeights), dailyEnabled:value.dailyEnabled!==false,
+      cashAccount: cash.opened && Number.isFinite(cash.initial) && ['skip','entries','settled'].every(k=>Array.isArray(cash[k])) ? cash : null,
+      ...Object.fromEntries(['holdings','observations','transactions','alerts','journal','watchlist','events'].map((key) => [key, Array.isArray(value[key]) ? value[key] : []])), watchlistGroups: value.watchlistGroups && typeof value.watchlistGroups === 'object' && !Array.isArray(value.watchlistGroups) ? value.watchlistGroups : {}, settings: value.settings && typeof value.settings === 'object' ? { ...initialState.settings, ...value.settings, topupReviewReminders: Array.isArray(value.settings.topupReviewReminders) ? value.settings.topupReviewReminders : [] } : { ...initialState.settings } };
   }
   function showAccountGate(message) {
     $('accountGate').hidden = false; $('appShell').hidden = true; $('logoutBtn').hidden = true;
@@ -186,7 +194,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     }
     const otherFields = [
       ['observations', '價格觀察'], ['alerts', '提醒'], ['journal', '投資日誌'],
-      ['watchlist', '自選股'], ['watchlistGroups', '自選分組'], ['events', '公司事件'], ['settings', '帳本設定']
+      ['watchlist', '自選股'], ['watchlistGroups', '自選分組'], ['events', '公司事件'], ['cashAccount','現金帳戶'], ['brokerChecks','對帳基準'], ['etfWeights','ETF 權重'], ['dailyEnabled','每日記錄'], ['settings', '帳本設定']
     ];
     const changedFields = otherFields.filter(([key]) => stableSerialize(portfolio[key]) !== stableSerialize(other[key]));
     if (changedFields.length) add(`另有${changedFields.map(([, label]) => label).join('、')}差異。`);
@@ -261,8 +269,11 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
   }
   function startAppServices() {
     if (servicesStarted) return;
-    servicesStarted = true; checkFugleStatus(); renderCandidates(); refreshQuotes(); checkTopupReviewReminders(); renderTopupReviewReminders();
-    refreshOverviewData();
+    servicesStarted = true;
+    wealth.start();
+    updatePersonalPanels();
+    checkFugleStatus(); renderCandidates(); refreshQuotes(); checkTopupReviewReminders(); renderTopupReviewReminders();
+    refreshOverviewData(false,'all');
     if (!$('workspace').hidden) maybeLoadWorkspaceHolding();
   }
   async function initAccountSync() {
@@ -353,7 +364,8 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
       cloudRevision = 0; cloudDirty = Boolean(hasPendingChanges);
       cloudReady = true; cloudSyncEnabled = true; activatingUserId = '';
       persistLocalOnly(); render(); showSyncedApp(); startAppServices();
-      if (cloudDirty) queueCloudSave();
+      if (row?.data && row.data.dailyEnabled === undefined && !cloudDirty) persist();
+      else if (cloudDirty) queueCloudSave();
     } catch (error) {
       if (cloudUser?.id !== user.id || sessionId !== cloudSession) return;
       const local = readAccountDraft(user.id);
@@ -490,7 +502,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
   };
   const internationalQuoteKey = (item) => [holdingMarket(item), String(item?.symbol || item?.name || '').toUpperCase(), String(item?.micCode || item?.exchange || '').toUpperCase()].join(':');
   const holdingQuote = (item) => {
-    if (holdingMarket(item) === 'tw') return quoteMap.get(stockCode(item.name));
+    if (holdingMarket(item) === 'tw') return quoteMap.get(stockCode(item.symbol) || stockCode(item.name));
     const quote = internationalQuoteMap.get(internationalQuoteKey(item));
     return quote && holdingCurrency(quote) === holdingCurrency(item) ? quote : undefined;
   };
@@ -545,6 +557,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     renderTrend();
     renderLedger(); renderAllocation(); renderAlerts(); renderJournal(); renderTopupReviewReminders();
     renderStockWatchlist(); renderEvents(); applyEyeComfort();
+    if (servicesStarted) updatePersonalPanels();
     void dividendTracker.refresh();
   }
   function overviewFxCurrencies(market, holdings) {
@@ -792,8 +805,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     const headers = data?.session?.access_token ? { Authorization: `Bearer ${data.session.access_token}` } : {};
     return fetch(url, { cache: 'no-store', headers });
   }
-  function refreshOverviewData(force = false) {
-    const market = $('overviewMarketFilter').value;
+  function refreshOverviewData(force = false, market = $('overviewMarketFilter').value) {
     const holdings = holdingsForOverview(market);
     if (market === 'tw') {
       if (force || Date.now() - lastQuoteFetchAt > 60000) return refreshQuotes();
@@ -832,6 +844,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
       } finally {
         nextFxCheckAt = Date.now() + (fxFailed || overviewFx.stale ? 60000 : 30 * 60000);
         overviewFxJob = null;
+        wealth.render();
         renderOverviewHoldings();
       }
     })();
@@ -1071,7 +1084,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
       const invested = unitShares * entry, plannedLoss = unitShares * riskPerShare;
       const target1 = marketTickPrice(item.target1), target2 = marketTickPrice(item.target2), gross1 = unitShares * (target1 - entry), gross2 = unitShares * (target2 - entry);
       const noSharesReason = unitShares ? '' : sizing.budgetUnlimited && sizing.lossUnlimited ? '預算與虧損上限都不限，無法估算股數；請至少設定其中一項。' : sizing.unit === 1000 ? '目前預算或虧損上限不足以估算 1 張（1000 股）' : '目前預算或虧損上限不足以估算 1 股';
-      return `<article class="screen-row"><div class="screen-row-top"><div class="candidate-stock"><b><span class="screen-rank">${offset + index + 1}</span>${esc(item.code)} ${esc(item.name || '')}</b><small>${esc(item.market || '台股')} · 日 K ${esc(item.date || '')} · 成交值 ${money(item.turnover)}</small></div><div class="screen-quote">${money(item.price)}<small class="${item.horizonReturn >= 0 ? 'positive' : 'negative'}">${data.horizon === 5 ? '5 日' : '20 日'} ${pct(item.horizonReturn)}</small></div><span class="screen-score screen-priority-${Number(item.priority) || 0}">${esc(item.priorityLabel || '一般觀察')} · ${item.score} 分</span></div><div class="screen-state">${esc(item.status)}</div><div class="screen-levels"><span>買入觀察區 <b>${marketRefMoney(item.entryLow)} – ${marketRefMoney(item.entryHigh)}</b></span><span>風險失效價 <b>${marketRefMoney(item.stop)}</b></span><span>假設停利 1R / 2R <b>${marketRefMoney(target1)} / ${marketRefMoney(target2)}</b></span></div><div class="screen-sizing"><b>部位試算（假設單檔使用整筆預算）</b><div><span>估算買入 <strong>${unitShares.toLocaleString('zh-TW')} 股</strong></span><span>假設進場均價 <strong>${marketRefMoney(entry)}</strong></span><span>預估投入 <strong>${money(invested)}</strong></span><span>觸及失效價估損 <strong>${money(plannedLoss)}</strong></span><span>全數停利 1R 毛利 <strong>${money(gross1)}</strong></span><span>全數停利 2R 毛利 <strong>${money(gross2)}</strong></span></div>${noSharesReason ? `<small class="sizing-warning">${noSharesReason}</small>` : ''}</div><div class="screen-reasons"><span>RSI ${item.rsi == null ? '資料不足' : Number(item.rsi).toFixed(1)}</span><span>${item.smaTrend ? '均線偏多' : '均線未偏多'}</span><span>${item.improving ? 'MACD 動能改善' : 'MACD 動能未改善'}</span><span>${item.volumeOK ? '成交量放大' : '量能未達確認'}</span></div><div class="candidate-links screen-links"><a href="${esc(newsUrl)}" target="_blank" rel="noopener noreferrer">相關新聞 ↗</a><a href="${esc(noticeUrl)}" target="_blank" rel="noopener noreferrer">公司公告 ↗</a></div></article>`;
+      return `<article class="screen-row"><div class="screen-row-top"><div class="candidate-stock"><b><span class="screen-rank">${offset + index + 1}</span>${esc(item.code)} ${esc(item.name || '')}</b><small>${esc(item.market || '台股')} · 日 K ${esc(item.date || '')} · 成交值 ${money(item.turnover)}</small></div><div class="screen-quote">${money(item.price)}<small class="${item.horizonReturn >= 0 ? 'positive' : 'negative'}">${data.horizon === 5 ? '5 日' : '20 日'} ${pct(item.horizonReturn)}</small></div><span class="screen-score screen-priority-${Number(item.priority) || 0}">${esc(item.priorityLabel || '一般觀察')} · ${item.score} / 7 分</span></div><div class="screen-state">${esc(item.status)}${item.score === 7 ? ' · 技術條件全數符合，分數不代表未來漲幅或勝率。' : ''}</div><div class="screen-levels"><span>買入觀察區 <b>${marketRefMoney(item.entryLow)} – ${marketRefMoney(item.entryHigh)}</b></span><span>風險失效價 <b>${marketRefMoney(item.stop)}</b></span><span>假設停利 1R / 2R <b>${marketRefMoney(target1)} / ${marketRefMoney(target2)}</b></span></div><div class="screen-sizing"><b>部位試算（假設單檔使用整筆預算）</b><div><span>估算買入 <strong>${unitShares.toLocaleString('zh-TW')} 股</strong></span><span>假設進場均價 <strong>${marketRefMoney(entry)}</strong></span><span>預估投入 <strong>${money(invested)}</strong></span><span>觸及失效價估損 <strong>${money(plannedLoss)}</strong></span><span>全數停利 1R 毛利 <strong>${money(gross1)}</strong></span><span>全數停利 2R 毛利 <strong>${money(gross2)}</strong></span></div>${noSharesReason ? `<small class="sizing-warning">${noSharesReason}</small>` : ''}</div><div class="screen-reasons"><span>RSI ${item.rsi == null ? '資料不足' : Number(item.rsi).toFixed(1)}</span><span>${item.smaTrend ? '均線偏多' : '均線未偏多'}</span><span>${item.improving ? 'MACD 動能改善' : 'MACD 動能未改善'}</span><span>${item.volumeOK ? '成交量放大' : '量能未達確認'}</span></div><div class="candidate-links screen-links"><a href="${esc(newsUrl)}" target="_blank" rel="noopener noreferrer">相關新聞 ↗</a><a href="${esc(noticeUrl)}" target="_blank" rel="noopener noreferrer">公司公告 ↗</a></div></article>`;
     }).join('') + `<nav class="screen-pagination" aria-label="候選股分頁"><span>第 ${currentPage} / ${pageCount} 頁 · 共 ${candidates.length.toLocaleString('zh-TW')} 檔</span><div><button type="button" class="secondary-button" data-screen-page="${currentPage - 1}" ${currentPage <= 1 ? 'disabled' : ''}>上一頁</button><button type="button" class="secondary-button" data-screen-page="${currentPage + 1}" ${currentPage >= pageCount ? 'disabled' : ''}>下一頁</button></div></nav>`;
     container.querySelectorAll('.screen-row').forEach((node, index) => {
       const item = shown[index], code = String(item.code), watched = state.watchlist.includes(code);
@@ -1304,6 +1317,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
   mountHoldingImport({
     getHoldings: () => state.holdings,
     getQuotes: () => quoteMap,
+    getBrokerChecks: () => state.brokerChecks,
     getTransactions: () => state.transactions.map((row) => ({ ...row, code: stockCode(row.stock) })),
     today: isoToday,
     saveTrades: (rows, applyToHoldings) => {
@@ -1345,7 +1359,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
       }
       return result.rows;
     },
-    saveHoldings: (rows) => {
+    saveHoldings: (rows, checks = {}) => {
       if ($('appShell').hidden || (supabaseClient && !cloudReady)) return false;
       const replacements = new Map(), additions = [];
       const updated = new Date().toLocaleDateString('zh-TW');
@@ -1359,6 +1373,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
           name: `${code} ${name}`.slice(0, 80), targetWeight: 0, ...position
         });
       }
+      state.brokerChecks = { ...state.brokerChecks, ...checks };
       state.holdings = state.holdings.map((holding) => replacements.get(holding) || holding).concat(additions);
       $('overviewMarketFilter').value = 'tw';
       persist();
@@ -1631,14 +1646,17 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     if (holdings.length === 1) $('alertStock').value = holdings[0].name;
     $('alertDialog').showModal();
   });
-  $('alertForm').addEventListener('submit', (event) => { event.preventDefault(); const stock = $('alertStock').value.trim(), target = num($('alertTarget').value); if (!stock || target <= 0) return showToast('請輸入股票和有效目標價。'); state.alerts.push({ id: crypto.randomUUID(), stock, direction: $('alertDirection').value, target, active: true, createdAt: isoToday() }); persist(); renderAlerts(); $('alertDialog').close(); showToast('價格提醒已儲存於此裝置。'); });
+  $('alertForm').addEventListener('submit', (event) => { event.preventDefault(); const stock = $('alertStock').value.trim(), target = num($('alertTarget').value); if (!stock || target <= 0) return showToast('請輸入股票和有效目標價。'); state.alerts.push({ id: crypto.randomUUID(), stock, direction: $('alertDirection').value, target, active: true, createdAt: isoToday() }); persist(); renderAlerts(); $('alertDialog').close(); showToast('價格提醒已儲存。可在「價格與通知」設定推播。'); });
   $('alertsContent').addEventListener('click', (event) => { const button = event.target.closest('[data-delete-alert]'); if (button) { state.alerts = state.alerts.filter((row) => row.id !== button.dataset.deleteAlert); persist(); renderAlerts(); } });
   $('addEvent').addEventListener('click', () => { $('eventForm').reset(); $('eventDate').value = isoToday(); if (state.holdings.length === 1) $('eventStock').value = state.holdings[0].name; $('eventDialog').showModal(); });
   $('eventForm').addEventListener('submit', (event) => { event.preventDefault(); const row = { id: crypto.randomUUID(), title: $('eventTitle').value.trim(), type: $('eventType').value, date: $('eventDate').value, stock: $('eventStock').value.trim(), note: $('eventNoteInput').value.trim() }; if (!row.title || !row.date) return showToast('請輸入事件名稱和日期。'); state.events.push(row); persist(); renderEvents(); $('eventDialog').close(); showToast('公司事件已儲存並加入同步。'); });
   $('eventsContent').addEventListener('click', (event) => { const button = event.target.closest('[data-delete-event]'); if (!button) return; state.events = state.events.filter((row) => row.id !== button.dataset.deleteEvent); persist(); renderEvents(); showToast('事件已刪除。'); });
   $('eyeModeToggle').addEventListener('click', () => { state.settings.eyeComfort = !state.settings.eyeComfort; applyEyeComfort(); persist(); showToast(state.settings.eyeComfort ? '已切換暖色護眼配色。' : '已切回標準配色。'); });
+  let pendingDecision=null;
+  $('journalForm').addEventListener('reset',()=>{ pendingDecision=null; });
+  $('journalDialog').addEventListener('close',()=>{ pendingDecision=null; });
   $('addJournal').addEventListener('click', () => { $('journalForm').reset(); $('journalDialog').showModal(); });
-  $('journalForm').addEventListener('submit', (event) => { event.preventDefault(); state.journal.unshift({ id: crypto.randomUUID(), title: $('journalTitle').value.trim(), stock: $('journalStock').value.trim(), thesis: $('journalThesis').value.trim(), risk: $('journalRisk').value.trim(), reviewDate: $('journalReviewDate').value, createdAt: isoToday(), done: false }); persist(); renderJournal(); $('journalDialog').close(); showToast('投資日誌已儲存於此裝置。'); });
+  $('journalForm').addEventListener('submit', (event) => { event.preventDefault(); state.journal.unshift({ ...(pendingDecision?{decision:pendingDecision}:{}), id: crypto.randomUUID(), title: $('journalTitle').value.trim(), stock: $('journalStock').value.trim(), thesis: $('journalThesis').value.trim(), risk: $('journalRisk').value.trim(), reviewDate: $('journalReviewDate').value, createdAt: isoToday(), done: false }); persist(); renderJournal(); $('journalDialog').close(); showToast('投資日誌已儲存於此裝置。'); });
   $('journalContent').addEventListener('click', (event) => { const done = event.target.closest('[data-complete-journal]'), remove = event.target.closest('[data-delete-journal]'); if (done) { const row = state.journal.find((item) => item.id === done.dataset.completeJournal); if (row) row.done = !row.done; persist(); renderJournal(); } if (remove) { state.journal = state.journal.filter((item) => item.id !== remove.dataset.deleteJournal); persist(); renderJournal(); } });
   $('backupForm').addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -1970,6 +1988,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     ];
     if (scenario.baselineWeight != null && scenario.addedWeight != null) rows.push(`同市場、同幣別持倉比重 ${scenario.baselineWeight.toFixed(1)}% → ${scenario.addedWeight.toFixed(1)}%。`);
     $('journalForm').reset();
+    pendingDecision = createDecision(item, scenario);
     $('journalTitle').value = (`${item.symbol} 持倉情境試算`).slice(0, 80);
     $('journalStock').value = (`${item.symbol} ${item.name || ''}`).trim().slice(0, 30);
     $('journalThesis').value = rows.join('\n');
@@ -2050,7 +2069,8 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
         const price = livePrice(holding), quote = holdingQuote(holding);
         if (!(price >= 0.0001)) throw new Error('請先在「我的持股」填寫有效的備用價格，或更新行情。');
         dataResult = { mode, result: topupApiResult({
-          ...input, symbol: input.symbolOrName, name: overviewPosition(holding).name, price, currency: holdingCurrency(holding),
+          ...input, symbol: holdingMarket(holding)==='tw' ? stockCode(holding.name) || holding.symbol : holding.symbol,
+          exchange:holding.exchange || '', micCode:holding.micCode || '', name: overviewPosition(holding).name, price, currency: holdingCurrency(holding),
           market: holdingMarket(holding), quoteSource: quote ? quote.source || 'TWSE／TPEx' : '持倉備用價格',
           quoteDate: quote?.date || quote?.datetime, priceType: quote ? '最近取得的持股行情' : '手動輸入的參考價格'
         }) };
@@ -2218,7 +2238,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     ctx.textAlign='left';ctx.textBaseline='alphabetic';ctx.fillStyle='#89938d';ctx.fillText(candles[0].date, left, height-8);ctx.textAlign='right';ctx.fillText(candles.at(-1).date, right, height-8);
   }
   window.addEventListener('resize', () => { if (trendData && !$('trendAnalysis').hidden) drawTrendChart(trendData.candles); if (heldStockData && !$('holdingAnalysis').hidden) drawHoldingCandles(heldStockData.candles); });
-  const pageTitles = { overview: '投資總覽', holdings: '我的持股', ledger: '交易與股利', allocation: '資產配置', alerts: '價格提醒', events: '公司事件', journal: '投資日誌', insights: '持股健檢', riskLab: '持倉壓力測試', trendAnalysis: '技術趨勢', holdingAnalysis: '持股分析', topup: '加碼試算', stockDesk: '個股查詢與自選', performance: '區間績效比較', candidates: '候選股篩選', watchlist: '價格觀察紀錄', news: '新聞與公告', globalTaiwanResearch: '國際事件與台股', assistant: '詢問助理', references: '研究來源', workspace: '多功能工作區' };
+  const pageTitles = { wealth:'資產與現金', digest:'每日投資報告', overview: '投資總覽', holdings: '我的持股', ledger: '交易與股利', allocation: '資產配置', alerts: '價格提醒', events: '公司事件', journal: '投資日誌', insights: '持股健檢', riskLab: '持倉壓力測試', trendAnalysis: '技術趨勢', holdingAnalysis: '持股分析', topup: '加碼試算', stockDesk: '個股查詢與自選', performance: '區間績效比較', candidates: '候選股篩選', watchlist: '價格觀察紀錄', news: '新聞與公告', globalTaiwanResearch: '國際事件與台股', assistant: '詢問助理', references: '研究來源', workspace: '多功能工作區' };
   const workspaceGrid = $('workspacePanelGrid'), workspaceHome = new Map();
   const workspaceTouch = window.matchMedia('(pointer: coarse)');
   const workspaceStacked = () => workspaceGrid.clientWidth < (workspaceTouch.matches ? 920 : 700);
@@ -2510,6 +2530,11 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     $('watchlist').hidden = page !== 'watchlist';
     $('references').hidden = page !== 'references';
     if (page === 'workspace') renderWorkspacePanels();
+    if (servicesStarted) {
+      updatePersonalPanels();
+      if (['wealth','digest','alerts','overview'].includes(page)) void wealth.read();
+      if (['wealth','digest'].includes(page)) refreshOverviewData(false,'all');
+    }
     if (page === 'insights') marketPerformance.openHealth();
     if (page === 'holdingAnalysis' && $('heldStockSelect').value && (!heldStockData || heldStockData.holdingId !== $('heldStockSelect').value)) loadHeldStock();
     if (page === 'riskLab') stressLab.refresh();
@@ -2693,7 +2718,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
   function renderAllocation() { const holdings = state.holdings.filter((item) => holdingMarket(item) === 'tw'), total = holdings.reduce((sum,item) => sum + livePrice(item)*num(item.shares),0), targets = holdings.reduce((sum,item) => sum + num(item.targetWeight),0); $('allocationContent').innerHTML = holdings.length ? `<div class="allocation-summary">已設定目標 ${targets.toFixed(1)}%${targets > 0 && Math.abs(targets-100)>0.5 ? ' · 目標比例合計未達 100%' : ''}</div>` + holdings.map((item) => { const actual = total ? livePrice(item)*num(item.shares)/total*100 : 0, target = num(item.targetWeight), diff = actual-target; return `<div class="allocation-row"><div class="allocation-label"><b>${esc(item.name)}</b><span>目前 ${actual.toFixed(1)}% · 目標 ${target ? `${target.toFixed(1)}%` : '未設定'} · 差距 ${target ? `${diff > 0 ? '+' : ''}${diff.toFixed(1)}%` : '—'}</span></div><div class="allocation-track"><i style="width:${Math.min(actual,100)}%"></i></div></div>`; }).join('') : '<div class="feature-empty">新增持股後可設定每檔目標比例。</div>'; }
   function renderAlerts() { $('alertsContent').innerHTML = state.alerts.length ? [...state.alerts].reverse().map((row) => `<article class="record-card"><div><b>${esc(row.stock)} · ${row.direction === 'above' ? '到達／高於' : '到達／低於'} ${money(row.target)}</b><p>${row.active ? '等待行情觸發' : `已於 ${esc(row.triggeredAt || '')} 觸發，當時 ${money(row.triggeredPrice)}`}${row.source === 'topup' ? ' · 到價後請重新檢視，不代表加碼建議' : ''}</p></div><button class="row-action" data-delete-alert="${esc(row.id)}" title="刪除提醒">×</button></article>`).join('') : '<div class="feature-empty">尚未設定價格提醒。</div>'; }
   function evaluateAlerts() { let changed = false, triggered = []; state.alerts.forEach((row) => { if (!row.active) return; const price = quoteMap.get(stockCode(row.stock))?.price; if (price == null) return; if ((row.direction === 'above' && price >= row.target) || (row.direction === 'below' && price <= row.target)) { row.active = false; row.triggeredAt = isoToday(); row.triggeredPrice = price; triggered.push(row.stock); changed = true; } }); if (changed) { persist(); renderAlerts(); showToast(`價格提醒觸發：${triggered.join('、')}`); } }
-  function renderJournal() { $('journalContent').innerHTML = state.journal.length ? state.journal.map((row) => `<article class="record-card journal-card ${row.done ? 'is-done' : ''}"><div><b>${esc(row.title)}${row.stock ? ` · ${esc(row.stock)}` : ''}</b><p>${esc(row.thesis)}</p>${row.risk ? `<small>風險／失效條件：${esc(row.risk)}</small>` : ''}<small>建立 ${esc(row.createdAt)}${row.reviewDate ? ` · 預計回顧 ${esc(row.reviewDate)}` : ''}</small></div><div class="record-actions"><button class="secondary-button" data-complete-journal="${esc(row.id)}">${row.done ? '取消完成' : '標記完成'}</button><button class="row-action" data-delete-journal="${esc(row.id)}" title="刪除日誌">×</button></div></article>`).join('') : '<div class="feature-empty">尚未建立投資日誌。</div>'; }
+  function renderJournal() { if (servicesStarted && !$('journal').hidden) decisionReview.render(); $('journalContent').innerHTML = state.journal.length ? state.journal.map((row) => `<article class="record-card journal-card ${row.done ? 'is-done' : ''}"><div><b>${esc(row.title)}${row.stock ? ` · ${esc(row.stock)}` : ''}</b><p>${esc(row.thesis)}</p>${row.risk ? `<small>風險／失效條件：${esc(row.risk)}</small>` : ''}<small>建立 ${esc(row.createdAt)}${row.reviewDate ? ` · 預計回顧 ${esc(row.reviewDate)}` : ''}</small></div><div class="record-actions"><button class="secondary-button" data-complete-journal="${esc(row.id)}">${row.done ? '取消完成' : '標記完成'}</button><button class="row-action" data-delete-journal="${esc(row.id)}" title="刪除日誌">×</button></div></article>`).join('') : '<div class="feature-empty">尚未建立投資日誌。</div>'; }
   function renderEvents() {
     const today = isoToday(), events = [...state.events].filter((row) => row.date && row.title).sort((a, b) => {
       const aUpcoming = a.date >= today, bUpcoming = b.date >= today;
@@ -2718,6 +2743,29 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
   function downloadJson(data, name) { const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), url = URL.createObjectURL(blob), link = document.createElement('a'); link.href = url; link.download = name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
   function applyBackup(data) { if (!Array.isArray(data.holdings) || !Array.isArray(data.observations)) throw new Error('格式不符'); if (!confirm('匯入備份會取代此瀏覽器目前的所有資料，確定繼續？')) return false; state = normalizePortfolio(data); persist(); render(); showToast('備份已匯入。'); return true; }
   if (state.holdings.length && stockCode(state.holdings[0].name)) $('trendSymbol').value = stockCode(state.holdings[0].name);
+  async function getJson(url, body) {
+    const session = await supabaseClient?.auth.getSession();
+    const token = session?.data?.session?.access_token;
+    if (supabaseClient && !token) throw Error('請先重新登入。');
+    const r = await fetch(url,{cache:'no-store',headers:{...(token ? {Authorization:'Bearer '+token}:{}),...(body ? {'Content-Type':'application/json'}:{})},
+      ...(body ? {method:'POST',body:JSON.stringify(body)}:{})});
+    const data=await r.json().catch(()=>null);
+    if(!r.ok || !data)throw Error(data?.error || '服務暫時無法連線。');
+    return data;
+  }
+  const shared={state:()=>state,client:()=>supabaseClient,user:()=>cloudUser?.id,save:persist};
+  const wealth = mountWealth({...shared,quote:holdingQuote,rates:()=>overviewFx.rates,showToast,esc,getJson,
+    refresh:()=>refreshOverviewData(true,'all')});
+  const notifications=mountNotifications(shared);
+  const decisionReview=mountDecisionReview($('decisionReview'),{getJournal:()=>state.journal,getJson,onChange:persist});
+  const etf=mountEtfExposure($('etfExposure'),{getJson,getManual:()=>state.etfWeights,setManual:w=>{state.etfWeights=w;persist()},
+    getPositions:()=>state.holdings.filter(h=>holdingMarket(h)==='tw').map(h=>({code:h.symbol || stockCode(h.name),name:h.name,value:livePrice(h)>0?livePrice(h)*num(h.shares):null}))});
+  function updatePersonalPanels(){
+    wealth.render();
+    if (!$('journal').hidden) decisionReview.render();
+    if (!$('allocation').hidden) etf.render();
+    if (!$('alerts').hidden) void notifications.open();
+  }
   let installPromptEvent = null;
   window.addEventListener('beforeinstallprompt', (event) => {
     event.preventDefault(); installPromptEvent = event; $('installAppBtn').hidden = false;

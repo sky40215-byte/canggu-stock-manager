@@ -1,3 +1,5 @@
+import { etfHoldings } from './etf-exposure.mjs';
+import { stockKey } from '../frontend/wealth-math.js';
 import http from 'node:http';
 import { createReadStream } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
@@ -485,7 +487,7 @@ async function fugleTrend(symbol, days, range) {
   if (range) {
     params.set('from', range.from);
     params.set('to', range.to);
-    params.set('adjusted', 'true');
+    if (range.adjusted !== false) params.set('adjusted', 'true');
   }
   while (true) {
     const now = Date.now();
@@ -942,6 +944,45 @@ async function screenStocks(priceLimit, horizon) {
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+    if (url.pathname === '/api/market/etf' && req.method === 'GET') {
+      if (!await authorizeMarketRequest(req,res)) return;
+      return send(res,200,await etfHoldings(url.searchParams.get('symbol')));
+    }
+    if (url.pathname === '/api/markets/history' && req.method === 'GET') {
+      if (!await authorizeMarketRequest(req,res)) return;
+      const {market,symbol,exchange,micCode,from,to} = Object.fromEntries(url.searchParams);
+      const selected=checkInternationalMarket(market);
+      const valid=d=>/^\d{4}-\d{2}-\d{2}$/.test(d) && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().startsWith(d);
+      if (!valid(from)||!valid(to)||from>=to||to>dividendDate()||Date.parse(to)-Date.parse(from)>364*86400000||
+        !/^[A-Z0-9._-]{1,30}$/.test(symbol||'')||!(micCode?/^[A-Z0-9]{4}$/.test(micCode):/^[A-Za-z0-9 ._-]{1,80}$/.test(exchange||''))) return send(res,400,{error:'請核對市場、股票與查詢日期'});
+      const result = await twelveDataRequest('time_series',{symbol,country:selected.country,...(micCode?{mic_code:micCode}:{exchange}),
+        interval:'1day',start_date:from,end_date:to,adjust:'none',order:'asc',outputsize:'365'});
+      return send(res,200,{adjusted:false,source:'Twelve Data 未還原日收盤價',currency:result.meta?.currency,
+        candles:(result.values||[]).map(r=>({date:String(r.datetime).slice(0,10),close:Number(r.close)}))});
+    }
+    if (url.pathname === '/api/scheduled-prices' && req.method === 'POST') {
+      const {ticket}=await readJsonBody(req);
+      if (!SUPABASE_URL || !/^[a-f0-9-]{36}$/.test(ticket||'')) return send(res,403,{});
+      // Redeem a single-use ticket. Only the scheduler can choose the requested symbols.
+      const job=await fetch(SUPABASE_URL.replace(/\/$/,'')+'/functions/v1/duangu-daily',{
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'redeem',ticket}),signal:AbortSignal.timeout(12000)});
+      if (!job.ok) return send(res,403,{});
+      const {tw,foreign,includeDividends}=await job.json();
+      const prices={},dividends={};
+      const codes=tw.filter(code=>/^\d{4,6}[A-Z]?$/.test(code));
+      const tasks=[];
+      if(codes.length) tasks.push(quotes().then(({quotes})=>{
+        for(const q of quotes)if(codes.includes(q.code)) prices['tw:'+q.code]=q;
+      }));
+      const fx=foreign.length?getTwdExchangeRates().catch(()=>null):null;
+      for(const h of foreign)tasks.push(internationalStockQuote(h.market,h.symbol,h.exchange,h.micCode,false)
+        .then(q=>{prices[stockKey(h)]=q}));
+      if(includeDividends)tasks.push((async()=>{
+        for(let i=0;i<codes.length;i+=5)await Promise.allSettled(codes.slice(i,i+5).map(async code=>{dividends[code]=await stockCashDividends(code)}));
+      })());
+      await Promise.allSettled(tasks);
+      return send(res,200,{prices,dividends,rates:(await fx)?.rates||{}});
+    }
     if (url.pathname === '/api/sync/config') return send(res, 200, { configured: Boolean(SUPABASE_URL && SUPABASE_ANON_KEY), production: process.env.NODE_ENV === 'production', url: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY });
     if (url.pathname === '/api/markets/status') return send(res, 200, {
       configured: Boolean(TWELVE_DATA_API_KEY), provider: 'Twelve Data',
@@ -1100,13 +1141,14 @@ const server = http.createServer(async (req, res) => {
       if (!FUGLE_API_KEY) return send(res, 503, { error: '伺服器尚未設定 Fugle 行情金鑰。' });
       const series = await Promise.all(codes.map(async (code) => {
         try {
-          const { candles } = await fugleTrend(code, 0, { from, to });
+          const { candles } = await fugleTrend(code, 0, { from, to, adjusted: url.searchParams.get('adjusted') !== 'false' });
           return { code, candles: candles.map(({ date, close }) => ({ date: String(date).slice(0, 10), close })).filter((row) => row.date >= from && row.date <= to && row.close > 0) };
         } catch (error) {
           return { code, error: error.status ? error.message : '暫時無法取得歷史行情。' };
         }
       }));
-      return send(res, 200, { series, source: 'Fugle 還原日收盤價' });
+      const adjusted = url.searchParams.get('adjusted') !== 'false';
+      return send(res, 200, { series, adjusted, source: adjusted ? 'Fugle 還原日收盤價' : 'Fugle 未還原日收盤價' });
     }
     if (url.pathname === '/api/market/industries' && req.method === 'GET') {
       const companies = await publicTaiwanCompanies();

@@ -1,4 +1,5 @@
 import { isTaiwanImportCode, matchHoldingNames, maxImageHoldings, parseTradeDate, readHoldingTable, readPaddleHoldingTable, readPaddleTradeTable, reviewImageHoldings } from './holding-image-import.js?v=20261126h';
+import { brokerCheckUpdates, brokerDateIssue, reconcileBrokerHolding } from './broker-reconcile.js?v=20261210b';
 
 const allowedImages = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const maxFileBytes = 12 * 1024 * 1024;
@@ -145,7 +146,7 @@ async function scanPaddle(sources, signal, progress, scanSource, failedSource) {
   }
 }
 
-export function mountHoldingImport({ getHoldings, getQuotes, getTransactions, saveHoldings, saveTrades, requestCloudScan, today, escape }) {
+export function mountHoldingImport({ getHoldings, getQuotes, getTransactions, getBrokerChecks = () => ({}), saveHoldings, saveTrades, requestCloudScan, today, escape }) {
   const byId = (id) => document.getElementById('holdingImport' + id);
   const dialog = byId('Dialog'), form = byId('Form'), file = byId('File'), review = byId('Review');
   const image = byId('Image'), zoom = byId('Zoom'), body = byId('Rows'), status = byId('Status');
@@ -155,6 +156,16 @@ export function mountHoldingImport({ getHoldings, getQuotes, getTransactions, sa
   const paddleButton = byId('Paddle'), paddleHint = byId('PaddleHint');
   const sourceSelect = byId('Source'), frame = byId('Frame'), highlight = byId('Highlight'), evidenceHint = byId('EvidenceHint');
   const tradeOptions = byId('TradeOptions'), applyTrades = byId('ApplyTrades');
+  const inventory = document.createElement('div');
+  inventory.className = 'holding-import-trade-options';
+  inventory.innerHTML = `<label>庫存日期 <input id="holdingImportInventoryDate" type="date" required></label>
+    <small>請依截圖選擇日期。多張截圖需為同一天，並涵蓋該股票所有帳戶。</small>
+    <div id="holdingImportBalance" role="status"></div>
+    <details hidden><summary></summary><small></small></details>`;
+  grid.prepend(inventory);
+  const inventoryDate = byId('InventoryDate'), balance = byId('Balance');
+  const missing = inventory.querySelector('details');
+  inventoryDate.addEventListener('input', refreshReview);
   let sources = [], imageReady = false, scan = null, advancedBusy = false, available = null, drafts = [], trade = false;
   let openAIRetryAt = 0, retryTimer;
 
@@ -203,6 +214,12 @@ export function mountHoldingImport({ getHoldings, getQuotes, getTransactions, sa
     zoom.textContent = '放大截圖';
     drafts = [];
     body.replaceChildren();
+    inventory.hidden = inventoryDate.disabled = trade;
+    inventoryDate.max = today();
+    inventoryDate.value = '';
+    balance.textContent = '';
+    missing.hidden = true;
+    missing.open = false;
     review.hidden = true;
     review.classList.toggle('holding-import-trades', trade);
     submit.disabled = true;
@@ -222,7 +239,11 @@ export function mountHoldingImport({ getHoldings, getQuotes, getTransactions, sa
         return `<td data-label="${label}">${options ? `<select ${access}>${options}</select>` : `<input ${access} ${attributes} value="${escape(row[key] ?? '')}">`}</td>`;
       }).join('')}
       <td data-label="處理方式"><select data-field="action" aria-label="第 ${index + 1} 筆處理方式" aria-describedby="holdingImportNote${index}"></select></td>
-    </tr><tr class="holding-import-row-note" hidden><td colspan="${columns.length + 1}" id="holdingImportNote${index}"></td></tr>`).join('');
+    </tr><tr class="holding-import-row-note" hidden><td colspan="${columns.length + 1}" id="holdingImportNote${index}">${trade ? '' : `
+      <strong></strong><div data-notes></div>
+      <div class="holding-import-trade-options" hidden><label>
+        <input type="checkbox" data-verified="${index}"><span></span>
+      </label></div>`}</td></tr>`).join('');
     if (trade) body.querySelectorAll('[data-field="type"]').forEach((input, index) => { input.value = drafts[index].type || ''; });
     addRow.disabled = drafts.length >= maxDrafts;
     return refreshReview();
@@ -231,6 +252,8 @@ export function mountHoldingImport({ getHoldings, getQuotes, getTransactions, sa
   function refreshReview() {
     if (trade) return refreshTradeReview();
     const holdings = getHoldings(), quotes = getQuotes();
+    const checks = getBrokerChecks() || {}, trades = getTransactions();
+    const date = inventoryDate.value, dateIssue = brokerDateIssue(date, today());
     const byCode = new Map();
     drafts.forEach((draft, index) => {
       const code = draft.code.normalize('NFKC').trim();
@@ -246,7 +269,7 @@ export function mountHoldingImport({ getHoldings, getQuotes, getTransactions, sa
       const canMerge = mode !== 'blocked' && group.some((position) => drafts[position].sourceIndex !== draft.sourceIndex && drafts[position].sourceIndex !== undefined);
       const matched = draft.action === mode || draft.action === 'skip' || (canMerge && draft.action === 'merge');
       if (!draft.action || !matched || (draft.mode && draft.mode !== mode)) {
-        draft.action = draft.action === undefined && mode === 'add' && (!group.length || group[0] === index) ? 'add' : 'skip';
+        draft.action = draft.action === undefined && mode === 'add' && group.length === 1 ? 'add' : 'skip';
         normalizedActions = true;
       }
       draft.mode = mode;
@@ -263,6 +286,11 @@ export function mountHoldingImport({ getHoldings, getQuotes, getTransactions, sa
         continue;
       }
       const base = current[bases[0]];
+      base.combinedSources = sourcesInUse.map((index) => index + 1);
+      const normalizedName = (row) => row.name.normalize('NFKC').replace(/臺/g, '台').replace(/[\s*]/g, '').toUpperCase();
+      if (merges.some((index) => normalizedName(current[index]) !== normalizedName(base))) {
+        base.issues.push('合併的股票名稱不同，請先核對代號與名稱');
+      }
       if ([base, ...merges.map((index) => current[index])].some((row) => row.issues.length)) {
         base.issues.push('請先修正要合併的資料');
         continue;
@@ -277,6 +305,7 @@ export function mountHoldingImport({ getHoldings, getQuotes, getTransactions, sa
       if (!Number.isSafeInteger(base.shares) || !Number.isFinite(base.cost)) base.issues.push('合併後的股數或成本超出有效範圍');
       base.notes.unshift(`合併後 ${base.shares.toLocaleString('zh-TW')} 股，均價 ${displayCost(base.cost)} 元／股`);
     }
+    let unchecked = 0, differences = 0, unknown = 0, matches = 0;
     current.forEach((result, index) => {
       const draft = drafts[index], row = body.querySelector(`[data-index="${index}"]`);
       const selector = row.querySelector('[data-field="action"]'), mode = draft.mode;
@@ -288,20 +317,54 @@ export function mountHoldingImport({ getHoldings, getQuotes, getTransactions, sa
       }
       selector.value = draft.action;
       const prior = result.existing[0];
-      const comparison = result.existing.length === 1
-        ? `股數 ${Number(prior.shares).toLocaleString('zh-TW')} → ${draft.shares ? result.shares.toLocaleString('zh-TW') : '待填'} 股，均價 ${displayCost(prior.cost)} → ${draft.cost ? displayCost(result.cost) : '待填'} 元／股` : '';
+      const selected = ['add', 'update'].includes(draft.action);
+      const merged = draft.action === 'merge';
+      const comparison = !merged && result.existing.length === 1
+        ? `目前帳本 → 券商庫存，股數 ${Number(prior.shares).toLocaleString('zh-TW')} → ${draft.shares ? result.shares.toLocaleString('zh-TW') : '待填'} 股，均價 ${displayCost(prior.cost)} → ${draft.cost ? displayCost(result.cost) : '待填'} 元／股` : '';
       const repeat = byCode.get(result.code)?.length > 1
         ? draft.canMerge ? '同代號出現在多張截圖。重疊請略過，確認是不同帳戶再合併' : '同代號有多筆，請保留一筆'
         : '';
       const note = row.nextElementSibling;
-      note.querySelector('td').textContent = [sourceLabel(draft), comparison, repeat, ...result.issues, ...result.notes].filter(Boolean).join('。');
-      note.hidden = !note.textContent.trim();
-      row.classList.toggle('holding-import-needs-review', draft.action !== 'skip' && result.issues.length > 0);
+      const check = !merged && !dateIssue && !result.issues.length
+        ? reconcileBrokerHolding(result, checks[result.code], trades, date) : null;
+      if (check?.status === 'blocked') result.issues.push(check.message);
+      const discrepancy = check?.status === 'different';
+      if (check?.status === 'matched') matches++;
+      else if (discrepancy) differences++;
+      else if (!merged) unknown++;
+      const costChanged = prior && draft.cost && Number(prior.cost) !== result.cost;
+      note.querySelector('strong').textContent = check && check.status !== 'blocked' ? check.message : '';
+      note.querySelector('[data-notes]').textContent = [
+        sourceLabel(draft), comparison, repeat,
+        discrepancy ? '請核對漏登成交、股票分割、帳戶範圍或辨識錯誤' : '',
+        costChanged ? '均價不同，請確認手續費是否計入成本' : '',
+        ...result.issues, ...result.notes
+      ].filter(Boolean).join('。');
+      const verify = note.querySelector('[data-verified]');
+      const canVerify = selected && check && !result.issues.length;
+      const key = canVerify ? JSON.stringify([date, result.code, result.name, result.shares, result.cost, result.price,
+        result.combinedSources, prior?.shares, prior?.cost, check.message]) : null;
+      if (draft.reviewKey !== key) draft.verified = false;
+      draft.reviewKey = key;
+      verify.checked = Boolean(draft.verified);
+      verify.closest('div').hidden = !canVerify;
+      verify.nextElementSibling.textContent = result.combinedSources
+        ? `已核對 ${result.code}，第 ${result.combinedSources.join('、')} 張為不同帳戶，確認合併`
+        : `已核對 ${result.code} 的日期、股數與均價${prior ? '，確認更新帳本' : ''}`;
+      if (canVerify && !draft.verified) unchecked++;
+      note.hidden = false;
+      row.classList.toggle('holding-import-needs-review', Boolean(discrepancy || costChanged || (draft.action !== 'skip' && result.issues.length)));
     });
+    const omitted = holdings.filter((holding) => !holding.market || holding.market === 'tw')
+      .filter((holding) => !byCode.has(holding.symbol || String(holding.name).match(/\b\d{4,6}[A-Z]?\b/i)?.[0]));
+    missing.hidden = !omitted.length;
+    missing.querySelector('summary').textContent = `本次未列 ${omitted.length} 筆持股，保留原紀錄`;
+    missing.querySelector('small').textContent = omitted.map((holding) => holding.name || holding.symbol).join('、');
+    balance.textContent = dateIssue || `股數相符 ${matches} 筆，股數有差異 ${differences} 筆，首次或待查 ${unknown} 筆`;
     const selected = current.map((row, index) => ({ ...row, action: drafts[index].action })).filter((row) => ['add', 'update'].includes(row.action));
     const incomplete = current.filter((row, index) => drafts[index].action !== 'skip' && row.issues.length).length;
-    count.textContent = !drafts.length ? '' : `待匯入 ${selected.length} 檔${incomplete ? `，${incomplete} 筆待修正` : ''}`;
-    submit.disabled = advancedBusy || !selected.length || Boolean(incomplete);
+    count.textContent = !drafts.length ? '' : `待匯入 ${selected.length} 檔${incomplete ? `，${incomplete} 筆待修正` : ''}${unchecked ? `，${unchecked} 筆待勾選` : ''}`;
+    submit.disabled = advancedBusy || !selected.length || Boolean(dateIssue || incomplete || unchecked);
     return selected;
   }
 
@@ -401,14 +464,14 @@ export function mountHoldingImport({ getHoldings, getQuotes, getTransactions, sa
 
   function openImport(forTrades) {
     trade = forTrades;
-    byId('Title').textContent = trade ? '從截圖匯入成交明細' : '從截圖匯入持股';
+    byId('Title').textContent = trade ? '從截圖匯入成交明細' : '券商截圖匯入與對帳';
     byId('Intro').textContent = trade
       ? '選擇含欄位標題的台股券商成交明細。請核對成交日期、方向、股數、單價與費用。'
-      : '選擇台股券商的庫存截圖或照片，核對股數及每股平均成本後匯入「我的持股」。';
+      : '上傳台股庫存截圖，依上次核對的股數和之後的成交推算庫存，逐筆比對券商資料。';
     byId('PaddleHint').textContent = trade ? '成交明細在此裝置辨識。第一次使用會下載模型。'
       : '可辨識有表頭的庫存表格，或標有股數和均價的卡片。多張截圖一律在此裝置辨識。';
     byId('ReviewHint').textContent = trade ? '金額以新台幣計。若截圖沒有列出手續費或交易稅，請確認金額後填入。'
-      : '備用價可留空，有收盤行情時會優先使用行情。';
+      : '既有持股預設略過。請選擇「更新持股」並逐筆勾選，確認匯入後才會更新持股及下次對帳基準。略過或未列的股票維持原狀，不會補登交易。備用價可留空。';
     tradeOptions.hidden = !trade;
     applyTrades.checked = false;
     available = null;
@@ -578,6 +641,11 @@ export function mountHoldingImport({ getHoldings, getQuotes, getTransactions, sa
   });
 
   body.addEventListener('input', (event) => {
+    if (event.target.hasAttribute('data-verified')) {
+      drafts[Number(event.target.dataset.verified)].verified = event.target.checked;
+      refreshReview();
+      return;
+    }
     const key = event.target.dataset.field;
     if (!key) return;
     const row = drafts[Number(event.target.closest('[data-index]').dataset.index)];
@@ -599,6 +667,13 @@ export function mountHoldingImport({ getHoldings, getQuotes, getTransactions, sa
     if (!dialog.open || review.hidden || advancedBusy) return;
     const selected = refreshReview();
     if (submit.disabled) return;
-    if (trade ? saveTrades(selected, applyTrades.checked) : saveHoldings(selected)) dialog.close();
+    if (trade) {
+      if (saveTrades(selected, applyTrades.checked)) dialog.close();
+      return;
+    }
+    let checks;
+    try { checks = brokerCheckUpdates(selected, inventoryDate.value); }
+    catch (error) { setStatus(error.message); return; }
+    if (saveHoldings(selected, checks)) dialog.close();
   });
 }

@@ -1,0 +1,31 @@
+.personal-page, .desk-panel { min-width:0; color:var(--desk-ink); font-variant-numeric:tabular-nums }
+.desk-panel { margin:20px 0; padding:18px; background:var(--desk-paper); border:1px solid var(--desk-panel-line); border-radius:8px; overflow-wrap:anywhere }
+.personal-page h3, .desk-panel h3 { margin:18px 0 10px; font-size:17px }
+.personal-page p, .desk-panel p, .personal-muted { margin:9px 0; font-size:14px; line-height:1.65 }
+.personal-muted, .personal-grid small { color:var(--desk-muted) }
+.personal-toolbar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; margin-block:12px }
+.overview-links { margin:0; font-size:14px; padding:6px 2px }
+.overview-links a, .personal-page a, .desk-panel a { color:var(--desk-accent-ink); text-underline-offset:3px }
+.personal-toolbar select { width:auto; max-width:100% }
+.personal-toolbar h3 { margin:0 }
+.personal-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(178px,100%),1fr)); gap:12px; align-items:end; margin:14px 0 }
+.personal-grid.metrics { align-items:stretch; background:var(--desk-soft); gap:1px; border:1px solid var(--desk-line); border-radius:7px; overflow:hidden }
+.personal-grid.metrics>div { min-width:0; padding:15px; background:var(--desk-paper) }
+.personal-grid.metrics strong { display:block; margin-top:5px; font-size:clamp(17px,1.6vw,25px); overflow-wrap:anywhere }
+.personal-scroll { max-width:100%; max-height:420px; overflow:auto; margin-block:12px }
+.personal-table { width:100%; min-width:430px; border-collapse:collapse; white-space:nowrap; font-size:14px }
+.personal-table :is(td,th){ text-align:right; padding:10px; border-bottom:1px solid var(--desk-line) }
+.personal-table :is(td,th):first-child { text-align:left }
+.personal-table th { position:sticky;top:0;z-index:1;background:var(--desk-table-head) }
+.personal-page summary, .desk-panel summary { cursor:pointer; font-weight:600; color:var(--desk-accent-ink); padding:8px 0 }
+.personal-page label, .desk-panel label { font-size:14px; color:var(--desk-ink); line-height:1.6 }
+:is(.personal-page,.desk-panel) input[type=checkbox] { display:inline-block; width:17px; height:17px; vertical-align:middle; accent-color:var(--desk-accent) }
+#assetPlot { padding:14px; background:var(--desk-soft); border-radius:7px }
+#assetPlot svg { display:block; width:100%; max-height:260px }
+#assetSlider { padding:0; min-height:24px; width:100%; accent-color:var(--desk-accent) }
+#assetCursor { font-weight:700; color:var(--desk-accent-ink) }
+#reportFacts { border-left:3px solid var(--desk-accent); background:var(--desk-soft); padding:10px 18px }
+#reportFacts p:first-child { font-size:19px; font-weight:700 }
+#digestAnswer { white-space:pre-wrap; overflow-wrap:anywhere; margin:16px 0; line-height:1.75 }
+#noticesList { max-height:240px; overflow:auto }
+@media(max-width:680px){.desk-panel{padding:12px}.personal-grid.metrics>div{padding:9px 12px}.personal-grid.metrics{grid-template-columns:1fr}.personal-grid.metrics strong{font-size:17px}.personal-toolbar{gap:8px}}
