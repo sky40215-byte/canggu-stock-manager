@@ -1,4 +1,4 @@
-import { mountWealth } from './wealth.js?v=20261221b';
+import { mountWealth } from './wealth.js?v=20261222a';
 import { mountNotifications } from './notifications.js?v=20261221a';
 import { createDecision, mountDecisionReview } from './decision-review.js?v=20261221a';
 import { mountEtfExposure } from './etf-exposure.js?v=20261221a';

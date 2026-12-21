@@ -1,4 +1,4 @@
-import {cashLedger,wealthSnapshot,wealthChange,investmentReturns,taipeiDay,reconcileFlows} from './wealth-math.js?v=20261221a';
+import {cashLedger,wealthSnapshot,wealthChange,investmentReturns,taipeiDay,reconcileFlows} from './wealth-math.js?v=20261222a';
 
 const money=n=>Number.isFinite(n)?'NT$ '+n.toLocaleString('zh-TW',{maximumFractionDigits:2}):'—';
 const pct=n=>Number.isFinite(n)?(n*100).toFixed(2)+'%':'—';

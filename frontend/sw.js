@@ -1,13 +1,13 @@
-const CACHE_NAME = 'canggu-app-shell-v40';
+const CACHE_NAME = 'canggu-app-shell-v41';
 const APP_SHELL = [
   '/',
   '/index.html',
   '/styles.css?v=20261128d',
   '/workbench.css?v=20261210a',
-  '/app.js?v=20261221b',
+  '/app.js?v=20261222a',
   '/personal.css?v=20261221a',
-  '/wealth.js?v=20261221b',
-  '/wealth-math.js?v=20261221a',
+  '/wealth.js?v=20261222a',
+  '/wealth-math.js?v=20261222a',
   '/notifications.js?v=20261221a',
   '/decision-review.js?v=20261221a',
   '/etf-exposure.js?v=20261221a',
@@ -59,6 +59,25 @@ self.addEventListener('fetch', (event) => {
       if (response.ok) caches.open(CACHE_NAME).then((cache) => cache.put(url.pathname === '/demo.html' ? '/demo.html' : '/index.html', response.clone()));
       return response;
     }).catch(async () => (await caches.match(url.pathname === '/demo.html' ? '/demo.html' : '/index.html')) || Response.error()));
+    return;
+  }
+
+  // Avoid mixing cached modules with new exports during a deployment.
+  if (request.destination === 'script' || url.pathname.endsWith('.js')) {
+    event.respondWith((async () => {
+      const cache = await caches.open(CACHE_NAME);
+      let response;
+      try {
+        response = await fetch(request, { cache: 'no-cache' });
+      } catch {
+        return (await cache.match(request)) || Response.error();
+      }
+      if (!response.ok) return (await cache.match(request)) || response;
+      if (response.headers.get('content-type')?.includes('javascript')) {
+        await cache.put(request, response.clone()).catch(() => {});
+      }
+      return response;
+    })());
     return;
   }
 
