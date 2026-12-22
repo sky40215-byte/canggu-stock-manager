@@ -1,3 +1,4 @@
+import { createScreen } from './candidates.js?v=20261222s1';
 import { mountPsc } from './psc-panel.js?v=psc1';
 import { mountWealth } from './wealth.js?v=20261222a';
 import { mountNotifications } from './notifications.js?v=20261221a';
@@ -315,6 +316,9 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     supabaseClient.auth.onAuthStateChange((event, session) => {
       if (event === 'SIGNED_OUT') {
         psc.reset();
+        screenGeneration++;screenCandidateResults=null;screenBoard.clear();
+        $('screenWarning').hidden=true;$('screenStatus').textContent='請重新篩選。';
+        $('runScreen').disabled=false;$('runScreen').textContent='篩選並試算';
         const wasSignedIn = Boolean(cloudUser || activatingUserId);
         cloudSession += 1;
         cloudSyncEnabled = false; cloudReady = false; cloudUser = null; activatingUserId = '';
@@ -1027,7 +1031,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     try {
       const response = await fetch('/api/quotes', { cache: 'no-store' }), data = await response.json();
       if (!response.ok) throw new Error(data.error || '行情更新失敗');
-      quoteMap = new Map(data.quotes.map((row) => [String(row.code), row])); lastQuoteFetchAt = Date.now(); render(); renderCandidates(data.quotes, data.updatedAt);
+      quoteMap = new Map(data.quotes.map((row) => [String(row.code), row])); lastQuoteFetchAt = Date.now(); render(); renderCandidates(data.quotes, data.updatedAt); updateScreenStatus();
       $('stockDeskQuoteDate').textContent = `官方收盤資料 ${data.quotes.map((row) => row.date).filter(Boolean).sort().at(-1) || data.updatedAt.slice(0, 10)} · ${data.source || 'TWSE／TPEx OpenAPI'}`;
       if ($('stockLookupInput').value.trim() && $('stockLookupMarket')?.value === 'tw') showStockLookup($('stockLookupInput').value);
       evaluateAlerts();
@@ -1067,49 +1071,59 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     if (screenPresets().some((row) => row.id === selected)) select.value = selected;
     $('removeScreenPreset').disabled = !select.value;
   }
-  function screenScoreDetails(item) {
-    if (!Array.isArray(item.scoreBreakdown)) return '';
-    return `<details class="screen-score-details"><summary>查看分數明細</summary><dl>
-      ${item.scoreBreakdown.map((row) => `<div><dt>${esc(row.label)}</dt><dd>${row.missing ? '資料不足' : row.points ? `${row.points > 0 ? '+' : ''}${Number(row.points)} 分` : '未觸發 · 0 分'}</dd></div>`).join('')}
-    </dl></details>`;
+  const screenBoard=createScreen($('screenContent'),{
+    esc,tick:marketTickPrice,toast:showToast,trend:openStockAnalysis,
+    watched:code=>state.watchlist.includes(code),
+    watch:code=>{
+      if(state.watchlist.includes(code))return;
+      state.watchlist.push(code);
+      state.watchlistGroups[code]='觀察中';
+      persist();renderStockWatchlist();showToast('已加入自選「觀察中」。');
+    }
+  });
+  let screenGeneration=0;
+  function screenSizing(){
+    const amount=(id,toggle)=>$(toggle).checked || ($(id).value===''&&!$(id).validity.badInput)
+      ? Infinity : $(id).validity.valid ? Number($(id).value) : NaN;
+    return {budget:amount('screenBudget','screenBudgetUnlimited'),
+      maxLoss:amount('screenMaxLoss','screenLossUnlimited'),unit:Number($('screenShareUnit').value)};
   }
-  function renderScreenCandidates(data, sizing, page = 1) {
-    const container = $('screenContent'), candidates = data.candidates || [], pageSize = 10;
-    if (!candidates.length) { container.innerHTML = `<div class="screen-empty">${esc(data.message || '目前沒有符合條件的候選，試著放寬每股價格上限或稍後再查。')}</div>`; return; }
-    const pageCount = Math.ceil(candidates.length / pageSize), currentPage = Math.max(1, Math.min(pageCount, Number(page) || 1)), offset = (currentPage - 1) * pageSize;
-    const shown = candidates.slice(offset, offset + pageSize);
-    container.innerHTML = `<div class="screen-results-heading"><b>符合行情條件 ${Number(data.eligibleCount ?? candidates.length).toLocaleString('zh-TW')} 檔 · 完成評分 ${candidates.length.toLocaleString('zh-TW')} 檔</b><span>依評分由高到低排序 · 每頁 ${pageSize} 檔</span></div>` + shown.map((item, index) => {
-      const newsUrl = `https://news.google.com/search?q=${encodeURIComponent(`"${item.code}" "${item.name}"`)}&hl=zh-TW&gl=TW`;
-      const noticeUrl = `https://mops.twse.com.tw/mops/web/t05st01?TYPEK=all&co_id=${encodeURIComponent(item.code)}`;
-      const entryLow = marketTickPrice(item.entryLow), entryHigh = marketTickPrice(item.entryHigh), stop = marketTickPrice(item.stop), entry = marketTickPrice((entryLow + entryHigh) / 2), riskPerShare = Math.max(0, entry - stop);
-      const riskShares = sizing.lossUnlimited ? Infinity : riskPerShare > 0 ? Math.floor(sizing.maxLoss / riskPerShare) : 0, budgetShares = sizing.budgetUnlimited ? Infinity : Math.floor(sizing.budget / entry), rawShares = Math.min(riskShares, budgetShares), unitShares = Number.isFinite(rawShares) ? Math.floor(rawShares / sizing.unit) * sizing.unit : 0;
-      const invested = unitShares * entry, plannedLoss = unitShares * riskPerShare;
-      const target1 = marketTickPrice(item.target1), target2 = marketTickPrice(item.target2), gross1 = unitShares * (target1 - entry), gross2 = unitShares * (target2 - entry);
-      const noSharesReason = unitShares ? '' : sizing.budgetUnlimited && sizing.lossUnlimited ? '預算與虧損上限都不限，無法估算股數；請至少設定其中一項。' : sizing.unit === 1000 ? '目前預算或虧損上限不足以估算 1 張（1000 股）' : '目前預算或虧損上限不足以估算 1 股';
-      return `<article class="screen-row"><div class="screen-row-top"><div class="candidate-stock"><b><span class="screen-rank">${offset + index + 1}</span>${esc(item.code)} ${esc(item.name || '')}</b><small>${esc(item.market || '台股')} · 日 K ${esc(item.date || '')} · 成交值 ${money(item.turnover)}</small></div><div class="screen-quote">${money(item.price)}<small class="${item.horizonReturn >= 0 ? 'positive' : 'negative'}">${data.horizon === 5 ? '5 日' : '20 日'} ${pct(item.horizonReturn)}</small></div><span class="screen-score screen-priority-${Number(item.priority) || 0}">${esc(item.priorityLabel || '一般觀察')} · ${item.score} / 7 分</span></div><div class="screen-state">${esc(item.status)}${item.score === 7 ? ' · 技術條件全數符合，分數不代表未來漲幅或勝率。' : ''}</div><div class="screen-levels"><span>買入觀察區 <b>${marketRefMoney(item.entryLow)} – ${marketRefMoney(item.entryHigh)}</b></span><span>風險失效價 <b>${marketRefMoney(item.stop)}</b></span><span>假設停利 1R / 2R <b>${marketRefMoney(target1)} / ${marketRefMoney(target2)}</b></span></div><div class="screen-sizing"><b>部位試算（假設單檔使用整筆預算）</b><div><span>估算買入 <strong>${unitShares.toLocaleString('zh-TW')} 股</strong></span><span>假設進場均價 <strong>${marketRefMoney(entry)}</strong></span><span>預估投入 <strong>${money(invested)}</strong></span><span>觸及失效價估損 <strong>${money(plannedLoss)}</strong></span><span>全數停利 1R 毛利 <strong>${money(gross1)}</strong></span><span>全數停利 2R 毛利 <strong>${money(gross2)}</strong></span></div>${noSharesReason ? `<small class="sizing-warning">${noSharesReason}</small>` : ''}</div><div class="screen-reasons"><span>RSI ${item.rsi == null ? '資料不足' : Number(item.rsi).toFixed(1)}</span><span>${item.smaTrend ? '均線偏多' : '均線未偏多'}</span><span>${item.improving ? 'MACD 動能改善' : 'MACD 動能未改善'}</span><span>${item.volumeOK ? '成交量放大' : '量能未達確認'}</span></div><div class="candidate-links screen-links"><a href="${esc(newsUrl)}" target="_blank" rel="noopener noreferrer">相關新聞 ↗</a><a href="${esc(noticeUrl)}" target="_blank" rel="noopener noreferrer">公司公告 ↗</a></div></article>`;
-    }).join('') + `<nav class="screen-pagination" aria-label="候選股分頁"><span>第 ${currentPage} / ${pageCount} 頁 · 共 ${candidates.length.toLocaleString('zh-TW')} 檔</span><div><button type="button" class="secondary-button" data-screen-page="${currentPage - 1}" ${currentPage <= 1 ? 'disabled' : ''}>上一頁</button><button type="button" class="secondary-button" data-screen-page="${currentPage + 1}" ${currentPage >= pageCount ? 'disabled' : ''}>下一頁</button></div></nav>`;
-    container.querySelectorAll('.screen-row').forEach((node, index) => {
-      const item = shown[index], code = String(item.code), watched = state.watchlist.includes(code);
-      node.querySelector('.screen-reasons').insertAdjacentHTML('afterend', screenScoreDetails(item));
-      node.querySelector('.screen-links').insertAdjacentHTML('afterbegin', `<button type="button" class="secondary-button" data-screen-watch="${esc(code)}" ${watched ? 'disabled' : ''}>${watched ? '已加入自選' : '＋ 加入自選'}</button>`);
+  function screenCriteria(){
+    return {price:$('screenPriceUnlimited').checked?Infinity:Number($('screenPriceLimit').value),
+      horizon:Number($('screenHorizon').value)};
+  }
+  function updateScreenStatus(){
+    if(!screenCandidateResults)return;
+    const {data,criteria}=screenCandidateResults, current=screenCriteria(), sizing=screenSizing();
+    const text=x=>x===Infinity?'不限':x>0?money(x):'待修正';
+    const messages=[`已掃描 ${data.analyzedCount} / ${data.eligibleCount} 檔，完成評分 ${data.candidates.length} 檔`,
+      `每股上限 ${text(criteria.price)} · ${criteria.horizon} 日 · 預算 ${text(sizing.budget)} · 估損上限 ${text(sizing.maxLoss)}`];
+    if(data.candidates.length) {
+      const dates=[...new Set(data.candidates.map(r=>r.date))].sort();
+      messages.push('日 K '+dates[0]+(dates.length>1?' 至 '+dates.at(-1)+'（各股日期不同）':''));
+    }
+    if(data.fromCache)messages.push('沿用近期掃描');
+    $('screenStatus').textContent=messages.join('　');
+    const warnings=[...(data.warnings||[])];
+    if(screenCandidateResults.failure)warnings.unshift(screenCandidateResults.failure+'　保留上次結果。');
+    if(criteria.price!==current.price||criteria.horizon!==current.horizon)
+      warnings.push('價格上限或區間已變更，請重新篩選。下方仍為上次結果。');
+    const newer=data.candidates.filter(r=>quoteMap.get(String(r.code))?.date>r.date).length;
+    if(newer)warnings.push(`${newer} 檔已有較新的收盤資料，請重新篩選。`);
+    $('screenWarning').hidden=!warnings.length;
+    $('screenWarning').textContent=warnings.join('　');
+  }
+  function recalcScreen(){
+    if(!screenCandidateResults)return;
+    updateScreenStatus();screenBoard.updatePlans(screenSizing());
+  }
+  for(const [toggle,id] of [['screenPriceUnlimited','screenPriceLimit'],['screenBudgetUnlimited','screenBudget'],['screenLossUnlimited','screenMaxLoss']]){
+    $(toggle).addEventListener('change',()=>{
+      $(id).disabled=$(toggle).checked;
+      recalcScreen();
     });
   }
-  $('screenContent').addEventListener('click', (event) => {
-    const add = event.target.closest('[data-screen-watch]');
-    if (add && !state.watchlist.includes(add.dataset.screenWatch)) {
-      state.watchlist.push(add.dataset.screenWatch);
-      state.watchlistGroups[add.dataset.screenWatch] = '觀察中';
-      persist(); renderStockWatchlist();
-      add.disabled = true; add.textContent = '已加入自選';
-      showToast('已加入自選「觀察中」。');
-      return;
-    }
-    const button = event.target.closest('[data-screen-page]');
-    if (button && !button.disabled && screenCandidateResults) renderScreenCandidates(screenCandidateResults.data, screenCandidateResults.sizing, Number(button.dataset.screenPage));
-  });
-  [['screenPriceUnlimited', 'screenPriceLimit'], ['screenBudgetUnlimited', 'screenBudget'], ['screenLossUnlimited', 'screenMaxLoss']].forEach(([toggleId, inputId]) => {
-    $(toggleId).addEventListener('change', () => { const input = $(inputId); input.disabled = $(toggleId).checked; if (input.disabled) input.value = ''; });
-  });
+  $('screenForm').addEventListener('input',recalcScreen);
   $('saveScreenPreset').addEventListener('click', () => {
     const name = prompt('為這組篩選條件命名')?.trim().slice(0, 40);
     if (!name) return;
@@ -1142,29 +1156,47 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     state.settings.screenPresets = screenPresets().filter((row) => row.id !== $('screenPreset').value);
     persist(); renderScreenPresets(); showToast('已刪除所選條件。');
   });
-  $('screenForm').addEventListener('submit', async (event) => {
+  $('screenForm').addEventListener('submit', async event=>{
     event.preventDefault();
-    const priceUnlimited = $('screenPriceUnlimited').checked, budgetUnlimited = $('screenBudgetUnlimited').checked, lossUnlimited = $('screenLossUnlimited').checked;
-    const priceLimit = priceUnlimited ? Infinity : Number($('screenPriceLimit').value), horizon = Number($('screenHorizon').value), budget = budgetUnlimited ? Infinity : Number($('screenBudget').value), maxLoss = lossUnlimited ? Infinity : Number($('screenMaxLoss').value), unit = Number($('screenShareUnit').value), button = $('runScreen');
-    if (!priceUnlimited && (!Number.isFinite(priceLimit) || priceLimit <= 0)) return showToast('請輸入大於 0 的每股價格上限，或選擇不限。');
-    if (!budgetUnlimited && (!Number.isFinite(budget) || budget <= 0)) return showToast('請輸入大於 0 的投入預算，或選擇不限。');
-    if (!lossUnlimited && (!Number.isFinite(maxLoss) || maxLoss <= 0)) return showToast('請輸入大於 0 的單筆最大可承受虧損，或選擇不限。');
-    button.disabled = true; button.textContent = '正在掃描…'; $('screenStatus').textContent = '正在整理上市櫃普通股行情，準備逐檔分析歷史日 K…'; $('screenContent').innerHTML = ''; screenCandidateResults = null;
+    const criteria=screenCriteria(), {price,horizon}=criteria;
+    if(!(price>0))return showToast('請設定每股價格上限，或勾選不限。');
+    const ticket=++screenGeneration, button=$('runScreen');
+    const prior=screenCandidateResults;
+    screenCandidateResults=null;
+    button.disabled=true;button.textContent='掃描中…';
+    $('screenWarning').hidden=true;
+    $('screenStatus').textContent='正在比對上市櫃收盤資料與成交值…';
+    screenBoard.clear();
+    async function fetchScan(url){
+      const response=await fugleFetch(url), result=await response.json();
+      if(!response.ok)throw Error(result.error||'行情查詢失敗，請稍後重試。');
+      if(!result.configured)throw Error('尚未設定 Fugle API 金鑰。');
+      return result;
+    }
     try {
-      let response = await fugleFetch(`/api/fugle/screen?priceLimit=${encodeURIComponent(priceUnlimited ? 'unlimited' : priceLimit)}&horizon=${encodeURIComponent(horizon)}`), data = await response.json();
-      if (!response.ok) throw new Error(data.error || '條件篩選失敗');
-      if (!data.configured) throw new Error('尚未設定 Fugle API 金鑰。');
-      while (data.status === 'running' && data.jobId) {
-        $('screenStatus').textContent = `正在分析全部符合行情條件的股票：${Number(data.scanned || 0).toLocaleString('zh-TW')} / ${Number(data.total || 0).toLocaleString('zh-TW')} 檔。歷史行情受 Fugle API 呼叫額度限制，完成時間依符合條件的股票數量而異。`;
-        await new Promise((resolve) => setTimeout(resolve, 2200));
-        response = await fugleFetch(`/api/fugle/screen/${encodeURIComponent(data.jobId)}`); data = await response.json();
-        if (!response.ok) throw new Error(data.error || '候選掃描中斷，請重新篩選。');
+      let data=await fetchScan(`/api/fugle/screen?priceLimit=${price===Infinity?'unlimited':price}&horizon=${horizon}`);
+      while(ticket===screenGeneration && data.status==='running' && data.jobId){
+        $('screenStatus').textContent=`正在掃描 ${data.scanned} / ${data.total} 檔 · 已評分 ${data.scored??0} 檔 · 依 Fugle 額度分批讀取，期間可切換其他功能。`;
+        screenBoard.progress(data);
+        await new Promise(resolve=>setTimeout(resolve,3000));
+        if(ticket!==screenGeneration)return;
+        data=await fetchScan('/api/fugle/screen/'+encodeURIComponent(data.jobId));
       }
-      const sizing = { budget, maxLoss, unit, budgetUnlimited, lossUnlimited };
-      screenCandidateResults = { data, sizing }; renderScreenCandidates(data, sizing);
-      $('screenStatus').textContent = `已分析 ${Number(data.analyzedCount || 0).toLocaleString('zh-TW')} / ${Number(data.eligibleCount || 0).toLocaleString('zh-TW')} 檔符合行情條件股票，完成評分 ${data.candidates?.length || 0} 檔；結果依分數由高至低排列，可翻頁瀏覽全部評分結果 · 每股上限 ${priceUnlimited ? '不限' : money(priceLimit)} · ${horizon === 5 ? '約一週' : '約一個月'} · 預算 ${budgetUnlimited ? '不限' : money(budget)} · 單筆虧損上限 ${lossUnlimited ? '不限' : money(maxLoss)} · ${unit === 1 ? '零股' : '整股'}估算 · 最近交易日資料${budgetUnlimited && lossUnlimited ? ' · 未設定部位上限，不估算股數' : ''}${data.warnings?.length ? ` · ${data.warnings.join('、')}` : ''}`;
-    } catch (error) { $('screenStatus').textContent = error.message; }
-    finally { button.disabled = false; button.textContent = '篩選並試算'; }
+      if(ticket!==screenGeneration)return;
+      if(!Array.isArray(data.candidates))throw Error('掃描未完成，請稍後重試。');
+      screenCandidateResults={data,criteria};
+      screenBoard.show(data,screenSizing());
+      updateScreenStatus();
+    }catch(error){
+      if(ticket!==screenGeneration)return;
+      screenBoard.clear();
+      if(prior){
+        screenCandidateResults={...prior,failure:error.message};
+        screenBoard.show(prior.data,screenSizing());updateScreenStatus();
+      }else $('screenStatus').textContent=error.message;
+    }finally{
+      if(ticket===screenGeneration){button.disabled=false;button.textContent='篩選並試算'}
+    }
   });
   function renderNews(items, message) {
     if (message) { $('newsContent').innerHTML = `<div class="news-empty">${esc(message)}</div>`; return; }
@@ -2524,6 +2556,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
   refreshWorkspaceLayouts();
   function showPage(page, updateHash = false) {
     if (!Object.hasOwn(pageTitles, page)) page = 'overview';
+    if(page==='candidates' && screenCandidateResults)screenBoard.draw();
     const main = $('top'), grid = document.querySelector('.lower-grid');
     if (page !== 'workspace') restoreWorkspacePanels();
     main.querySelectorAll(':scope > section').forEach((section) => { section.hidden = section.id !== page; });

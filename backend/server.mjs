@@ -1,3 +1,4 @@
+import { compareCandidates, historyReader, screenData } from './screening.mjs';
 import { etfHoldings } from './etf-exposure.mjs';
 import { stockKey } from '../frontend/wealth-math.js';
 import http from 'node:http';
@@ -872,73 +873,68 @@ async function askInternationalAnalysis(messages, marketContext, provider) {
   throw Object.assign(new Error('AI 連續兩次未回傳完整格式，請稍後重試或切換另一個模型。'), { status: 502, cause: lastError?.error });
 }
 const screenCache = new Map(), screenJobs = new Map(), screenJobByKey = new Map();
-function analyzeScreenCandles(quote, candles, horizon) {
-  if (candles.length < Math.max(22, horizon + 1)) return null;
-  const last = candles.at(-1), previous = candles.at(-2), baseline = candles.at(-horizon - 1), window = candles.slice(-horizon - 1, -1), recent20 = candles.slice(-21, -1);
-  const support = Math.min(...window.map((row) => Number(row.low)).filter(Number.isFinite)), resistance = Math.max(...window.map((row) => Number(row.high)).filter(Number.isFinite));
-  const trueRanges = candles.slice(-15).map((row, index, rows) => { const prev = candles[candles.length - rows.length + index - 1]; const h = Number(row.high), l = Number(row.low), pc = Number(prev?.close); return Number.isFinite(h) && Number.isFinite(l) ? Number.isFinite(pc) ? Math.max(h-l, Math.abs(h-pc), Math.abs(l-pc)) : h-l : null; }).filter(Number.isFinite);
-  const atr = trueRanges.length ? average(trueRanges) : last.close * 0.04;
-  const averageVolume = average(recent20.map((row) => Number(row.volume)).filter(Number.isFinite)), volumeOK = averageVolume > 0 && Number(last.volume) >= averageVolume * 1.2;
-  const horizonReturn = baseline?.close > 0 ? (last.close / baseline.close - 1) * 100 : 0, bullish = last.sma20 != null && last.sma60 != null && last.close > last.sma20 && last.sma20 > last.sma60;
-  const improving = last.macdHistogram != null && previous?.macdHistogram != null && last.macdHistogram > previous.macdHistogram;
-  const rsi = last.rsi14;
-  const scoreBreakdown = [
-    { label: '區間漲幅大於 0%', points: horizonReturn > 0 ? 1 : 0, missing: !(baseline?.close > 0) },
-    { label: '區間漲幅大於 2%', points: horizonReturn > 2 ? 1 : 0, missing: !(baseline?.close > 0) },
-    { label: '收盤價高於 20 日均線，且 20 日均線高於 60 日均線', points: bullish ? 2 : 0, missing: last.sma20 == null || last.sma60 == null },
-    { label: 'RSI 介於 40 至 65', points: rsi >= 40 && rsi <= 65 ? 1 : 0, missing: rsi == null },
-    { label: 'MACD 柱狀值較前一日上升', points: improving ? 1 : 0, missing: last.macdHistogram == null || previous?.macdHistogram == null },
-    { label: '成交量達近 20 日均量 1.2 倍', points: volumeOK ? 1 : 0, missing: !(averageVolume > 0) || !(last.volume > 0) },
-    { label: 'RSI 達 75 以上', points: rsi >= 75 ? -2 : 0, missing: rsi == null }
-  ];
-  const score = scoreBreakdown.reduce((sum, row) => sum + row.points, 0);
-  const breakout = last.close > resistance && bullish && rsi >= 50 && rsi <= 68 && improving && volumeOK;
-  const entryLow = breakout ? resistance : support, entryHigh = breakout ? resistance + atr * 0.25 : support + atr * 0.5, stop = Math.max(0, (breakout ? resistance : support) - atr * 0.5);
-  const entry = (entryLow + entryHigh) / 2, risk = Math.max(entry - stop, atr * 0.25), target1 = entry + risk, target2 = entry + risk * 2;
-  const pullback = !breakout && bullish && last.close >= entryLow && last.close <= entryHigh && rsi >= 35 && rsi <= 60 && improving;
-  const overextended = last.close > entryHigh;
-  const nearBuyZone = !overextended && Math.abs(last.close - entry) <= atr && bullish && rsi >= 38 && rsi <= 68 && improving;
-  const priority = pullback ? 4 : breakout && !overextended ? 3 : nearBuyZone ? 2 : overextended || rsi >= 75 ? 0 : 1;
-  const priorityLabel = pullback ? '回測區內・條件改善' : breakout && !overextended ? '突破量價確認' : nearBuyZone ? '接近觀察區・趨勢偏多' : overextended ? '高於觀察區・避免追價' : '一般觀察';
-  const status = pullback ? '回測支撐觀察區，等待轉強確認' : breakout ? (overextended ? '突破成立但已高於觀察區，避免追價' : '突破量價條件符合（以最近日 K 計算）') : overextended ? '現價高於觀察區，避免追價' : score >= 5 ? '趨勢條件較佳，等待價格進入觀察區' : '條件未齊，列為觀察';
-  const zoneDistance = Math.abs(last.close - entry) / Math.max(atr, 0.01);
-  return { code: quote.code, name: quote.name, market: quote.market, price: quote.price, date: last.date, turnover: quote.turnover, horizonReturn, score, scoreBreakdown, priority, priorityLabel, zoneDistance, rsi, entryLow, entryHigh, stop, target1, target2, support, resistance, status, volumeOK, smaTrend: bullish, improving, breakout, pullback };
+const readHistory=historyReader(fugleTrend);
+
+function scanProgress(job) {
+  return {configured:true,status:job.status,jobId:job.id,scanned:job.scanned,total:job.total,
+    horizon:job.horizon,updatedAt:job.updatedAt,scored:job.scored,leaders:job.leaders};
 }
 async function runScreenJob(job, universe) {
-  let next = 0, failures = 0;
-  const candidates = [];
+  let next=0, halted='';
+  const candidates=[], skipped={short:0,mismatch:0,invalid:0,failed:0};
   const worker = async () => {
-    while (next < universe.length) {
-      const index = next++, quote = universe[index];
+    while (!halted && next < universe.length) {
+      const quote=universe[next++];
       try {
-        const trend = await fugleTrend(String(quote.code), 90), item = analyzeScreenCandles(quote, trend.candles, job.horizon);
-        if (item) candidates.push(item);
-      } catch { failures++; }
+        const trend=await readHistory(quote);
+        const {item,reason}=screenData(quote,trend.candles,job.horizon);
+        if (item) {
+          candidates.push(item);
+          job.scored++;
+          job.leaders=[...job.leaders,item].sort(compareCandidates).slice(0,5);
+        } else skipped[reason]++;
+      } catch(error) {
+        skipped.failed++;
+        if([401,403,429].includes(error.status))halted=error.message;
+      }
       job.scanned++;
     }
   };
-  await Promise.all(Array.from({ length: 5 }, worker));
-  candidates.sort((a, b) => b.score - a.score || b.priority - a.priority || a.zoneDistance - b.zoneDistance || b.horizonReturn - a.horizonReturn || Number(b.turnover) - Number(a.turnover));
-  const data = { configured: true, status: 'complete', candidates, eligibleCount: universe.length, analyzedCount: job.scanned, horizon: job.horizon, updatedAt: job.updatedAt, warnings: failures ? [`${failures} 檔歷史資料無法取得或超出 API 配額`] : [] };
-  job.status = 'complete'; job.data = data; job.completedAt = Date.now();
-  screenCache.set(job.key, { time: Date.now(), data });
-  while (screenCache.size > 3) screenCache.delete(screenCache.keys().next().value);
+  await Promise.all(Array.from({length:5},worker));
+  candidates.sort(compareCandidates);
+  const warnings=[...job.warnings];
+  if(halted)warnings.push(halted);
+  const reasons={short:'日 K 不足',mismatch:'交易日或收盤價不一致',invalid:'日 K 欄位異常',failed:'行情讀取失敗'};
+  for(const [key,n] of Object.entries(skipped))if(n)warnings.push(n+' 檔'+reasons[key]);
+  if(job.scanned<job.total)warnings.push((job.total-job.scanned)+' 檔尚未掃描');
+  const data={configured:true,status:'complete',candidates,eligibleCount:job.total,analyzedCount:job.scanned,
+    horizon:job.horizon,updatedAt:job.updatedAt,warnings,skipped};
+  job.status='complete'; job.data=data; job.completedAt=Date.now();
+  if(!halted && !skipped.failed){
+    screenCache.set(job.key,{time:Date.now(),data});
+    while(screenCache.size>3)screenCache.delete(screenCache.keys().next().value);
+  }
   screenJobByKey.delete(job.key);
 }
-async function screenStocks(priceLimit, horizon) {
-  if (!FUGLE_API_KEY) return { configured: false };
-  const key = `${priceLimit}:${horizon}`, cached = screenCache.get(key);
-  if (cached && Date.now() - cached.time < 180000) return { ...cached.data, fromCache: true };
-  const activeId = screenJobByKey.get(key), activeJob = activeId && screenJobs.get(activeId);
-  if (activeJob) return { configured: true, status: activeJob.status, jobId: activeJob.id, scanned: activeJob.scanned, total: activeJob.total };
-  const market = await quotes();
-  const universe = market.quotes.filter((row) => /^\d{4}$/.test(String(row.code)) && !String(row.code).startsWith('0') && Number(row.price) > 0 && Number(row.price) <= priceLimit && Number(row.turnover) >= 30000000 && !/(ETF|基金|存託|權證|牛|熊|期貨|債)/i.test(String(row.name)));
-  if (!universe.length) return { configured: true, status: 'complete', candidates: [], eligibleCount: 0, analyzedCount: 0, horizon, updatedAt: market.updatedAt, message: '目前沒有符合價格及最低成交值條件的上市櫃個股。' };
-  const job = { id: randomUUID(), key, horizon, updatedAt: market.updatedAt, scanned: 0, total: universe.length, status: 'running', startedAt: Date.now() };
-  screenJobs.set(job.id, job); screenJobByKey.set(key, job.id);
-  void runScreenJob(job, universe).catch(() => { job.status = 'failed'; job.error = '分析工作中斷，請稍後重新篩選。'; screenJobByKey.delete(key); });
-  for (const [id, saved] of screenJobs) if (Date.now() - (saved.completedAt || saved.startedAt) > 60 * 60 * 1000) screenJobs.delete(id);
-  return { configured: true, status: 'running', jobId: job.id, scanned: 0, total: job.total, updatedAt: market.updatedAt };
+async function screenStocks(priceLimit,horizon) {
+  if(!FUGLE_API_KEY)return {configured:false};
+  const market=await quotes();
+  const key=`${priceLimit}:${horizon}:${market.updatedAt}`, cached=screenCache.get(key);
+  if(cached && Date.now()-cached.time<180000)return {...cached.data,fromCache:true};
+  const active=screenJobs.get(screenJobByKey.get(key));
+  if(active)return scanProgress(active);
+  const universe=market.quotes.filter(row=>/^[1-9]\d{3}$/.test(String(row.code)) && row.price>0 &&
+    row.price<=priceLimit && row.turnover>=30000000 && !/(ETF|基金|存託|權證|期貨|債)/i.test(row.name));
+  if(!universe.length)return {configured:true,status:'complete',candidates:[],eligibleCount:0,analyzedCount:0,
+    horizon,updatedAt:market.updatedAt,warnings:market.warnings,message:'沒有符合價格及成交值門檻的個股，請調高價格上限。'};
+  const job={id:randomUUID(),key,horizon,updatedAt:market.updatedAt,warnings:market.warnings||[],scanned:0,
+    total:universe.length,scored:0,leaders:[],status:'running',startedAt:Date.now()};
+  screenJobs.set(job.id,job); screenJobByKey.set(key,job.id);
+  void runScreenJob(job,universe).catch(()=>{
+    job.status='failed';job.completedAt=Date.now();job.error='分析工作中斷，請重新篩選。';screenJobByKey.delete(key);
+  });
+  for(const [id,saved] of screenJobs)if(saved.completedAt && Date.now()-saved.completedAt>600000)screenJobs.delete(id);
+  return scanProgress(job);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -1219,7 +1215,7 @@ const server = http.createServer(async (req, res) => {
       if (!job) return send(res, 404, { error: '掃描工作已失效，請重新篩選。' });
       if (job.status === 'complete') return send(res, 200, job.data);
       if (job.status === 'failed') return send(res, 502, { error: job.error || '分析工作中斷，請重新篩選。' });
-      return send(res, 200, { configured: true, status: job.status, jobId: job.id, scanned: job.scanned, total: job.total });
+      return send(res, 200, scanProgress(job));
     }
     if (url.pathname === '/api/quotes') return send(res, 200, await quotes());
     if (url.pathname === '/api/fundamentals') {
