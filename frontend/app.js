@@ -1,3 +1,4 @@
+import { mountPsc } from './psc-panel.js?v=psc1';
 import { mountWealth } from './wealth.js?v=20261222a';
 import { mountNotifications } from './notifications.js?v=20261221a';
 import { createDecision, mountDecisionReview } from './decision-review.js?v=20261221a';
@@ -313,6 +314,7 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     });
     supabaseClient.auth.onAuthStateChange((event, session) => {
       if (event === 'SIGNED_OUT') {
+        psc.reset();
         const wasSignedIn = Boolean(cloudUser || activatingUserId);
         cloudSession += 1;
         cloudSyncEnabled = false; cloudReady = false; cloudUser = null; activatingUserId = '';
@@ -2238,11 +2240,11 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     ctx.textAlign='left';ctx.textBaseline='alphabetic';ctx.fillStyle='#89938d';ctx.fillText(candles[0].date, left, height-8);ctx.textAlign='right';ctx.fillText(candles.at(-1).date, right, height-8);
   }
   window.addEventListener('resize', () => { if (trendData && !$('trendAnalysis').hidden) drawTrendChart(trendData.candles); if (heldStockData && !$('holdingAnalysis').hidden) drawHoldingCandles(heldStockData.candles); });
-  const pageTitles = { wealth:'資產與現金', digest:'每日投資報告', overview: '投資總覽', holdings: '我的持股', ledger: '交易與股利', allocation: '資產配置', alerts: '價格提醒', events: '公司事件', journal: '投資日誌', insights: '持股健檢', riskLab: '持倉壓力測試', trendAnalysis: '技術趨勢', holdingAnalysis: '持股分析', topup: '加碼試算', stockDesk: '個股查詢與自選', performance: '區間績效比較', candidates: '候選股篩選', watchlist: '價格觀察紀錄', news: '新聞與公告', globalTaiwanResearch: '國際事件與台股', assistant: '詢問助理', references: '研究來源', workspace: '多功能工作區' };
+  const pageTitles = { psc:'統一證券對帳', wealth:'資產與現金', digest:'每日投資報告', overview: '投資總覽', holdings: '我的持股', ledger: '交易與股利', allocation: '資產配置', alerts: '價格提醒', events: '公司事件', journal: '投資日誌', insights: '持股健檢', riskLab: '持倉壓力測試', trendAnalysis: '技術趨勢', holdingAnalysis: '持股分析', topup: '加碼試算', stockDesk: '個股查詢與自選', performance: '區間績效比較', candidates: '候選股篩選', watchlist: '價格觀察紀錄', news: '新聞與公告', globalTaiwanResearch: '國際事件與台股', assistant: '詢問助理', references: '研究來源', workspace: '多功能工作區' };
   const workspaceGrid = $('workspacePanelGrid'), workspaceHome = new Map();
   const workspaceTouch = window.matchMedia('(pointer: coarse)');
   const workspaceStacked = () => workspaceGrid.clientWidth < (workspaceTouch.matches ? 920 : 700);
-  const workspaceFeatureIds = Object.keys(pageTitles).filter((id) => !['overview', 'workspace'].includes(id));
+  const workspaceFeatureIds = Object.keys(pageTitles).filter((id) => !['overview', 'workspace', 'psc'].includes(id));
   workspaceFeatureIds.forEach((id) => { const element = $(id); if (element?.parentElement) workspaceHome.set(id, { parent: element.parentElement, next: element.nextElementSibling }); });
   let workspaceOpenPages = [];
   try { workspaceOpenPages = [...new Set(JSON.parse(localStorage.getItem('duanguWorkspacePages') || '[]').filter((id) => workspaceFeatureIds.includes(id)))]; } catch { workspaceOpenPages = []; }
@@ -2754,6 +2756,26 @@ import { fitAssistantMessages } from './assistant-payload.js?v=20261210a';
     return data;
   }
   const shared={state:()=>state,client:()=>supabaseClient,user:()=>cloudUser?.id,save:persist};
+  const psc = mountPsc($('psc'), {
+    book:()=>state, quote:code=>quoteMap.get(code), esc, owner:()=>cloudUser?.id,
+    save:async next=>{
+      if ($('appShell').hidden || cloudConflict || cloudWrite ||
+          (supabaseClient && (!cloudReady || !cloudSyncEnabled || !cloudUser))) {
+        throw Error('帳本尚未就緒，請先登入、完成同步或處理帳本衝突。');
+      }
+      const previous=state;
+      state={...previous,...next};
+      if(supabaseClient)persist();
+      else if(!persistLocalOnly()){
+        state=previous;
+        throw Error('本機儲存失敗，未變更帳本。');
+      }
+      render();
+      if(!supabaseClient)return '已寫入本機帳本，未上傳雲端。';
+      const saved=await saveCloudData();
+      return saved && !cloudDirty ? '已同步勾選項目到雲端帳本。' : '已保留本機修改，雲端尚未確認。請檢查同步狀態。';
+    }
+  });
   const wealth = mountWealth({...shared,quote:holdingQuote,rates:()=>overviewFx.rates,showToast,esc,getJson,renderAlerts,
     refresh:()=>refreshOverviewData(true,'all')});
   const notifications=mountNotifications(shared);
